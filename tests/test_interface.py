@@ -87,9 +87,17 @@ def test_custom_url_parse(module):
     assert module.custom_url_parse("https://www.audible.de/search?keywords=x") is None
 
 
-def test_search_returns_books_for_any_search_type(module):
-    # The GUI turns every hit into a book link, so a track search finds books too.
-    assert [r.result_id for r in module.search(DownloadTypeEnum.track, "hobbit")] == ["B000000001"]
+def test_chapter_link_downloads_only_that_chapter(module):
+    """Regression (review): chapter rows of an expanded book could not be downloaded."""
+    media = module.custom_url_parse("https://www.audible.de/pd/B000000001?chapter=1")
+    assert media.media_type is DownloadTypeEnum.track and media.media_id == "B000000001:1"
+    assert module.get_track_info(media.media_id).name == "Kapitel 1"
+
+
+def test_search_returns_books_only_for_albums(module):
+    # Hits are books (albums); a track or artist id would not resolve in the core (review).
+    assert module.search(DownloadTypeEnum.track, "hobbit") == []
+    assert module.search(DownloadTypeEnum.artist, "hobbit") == []
     (result,) = module.search(DownloadTypeEnum.album, "hobbit", limit=5)
     assert (result.result_id, result.name, result.artists, result.year, result.duration) == (
         "B000000001", "Der Hobbit", ["Tolkien"], "2011", 600)

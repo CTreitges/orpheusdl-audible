@@ -25,8 +25,9 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 
 ## Use
 
-- Paste a book link (`https://www.audible.de/pd/…/B0…`) or search (title, author, narrator or series;
-  searches your library, every hit is a whole book).
+- Paste a book link (`https://www.audible.de/pd/…/B0…`) or search with type **album** (title, author,
+  narrator or series; searches your library, every hit is a book). A link with `?chapter=<index>`
+  (0-based) downloads only that chapter.
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
   If that file gets damaged, delete it and sign in again.

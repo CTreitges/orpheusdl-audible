@@ -9,6 +9,7 @@ import json
 import os
 import threading
 from typing import Dict, Optional
+from urllib.parse import parse_qs, urlparse
 
 from utils.models import (
     AlbumInfo, CodecEnum, CodecOptions, DownloadEnum, DownloadTypeEnum, ManualEnum,
@@ -134,6 +135,10 @@ class ModuleInterface:
         asin = parse_asin(link)
         if not asin:
             return None
+        # The GUI links a single chapter row as .../pd/<ASIN>?chapter=<index>.
+        chapter = parse_qs(urlparse(link).query).get('chapter', [''])[0]
+        if chapter.isdigit():
+            return MediaIdentification(media_type=DownloadTypeEnum.track, media_id=track_id_for(asin, int(chapter)))
         return MediaIdentification(media_type=DownloadTypeEnum.album, media_id=asin)
 
     def _fail(self, what: str, error: Exception):
@@ -143,7 +148,9 @@ class ModuleInterface:
         return self.exception(f'{what}: {error}')
 
     def search(self, query_type: DownloadTypeEnum, query: str, track_info: TrackInfo = None, limit: int = 10):
-        # Every hit is a book, whatever the search type: the GUI opens it as a book link.
+        # Hits are books (albums); chapters are the tracks inside a book.
+        if query_type is not DownloadTypeEnum.album:
+            return []
         try:
             books = self.api().search(query, limit)
         except Exception as e:
