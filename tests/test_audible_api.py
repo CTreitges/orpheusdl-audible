@@ -5,9 +5,10 @@ import subprocess
 import pytest
 
 from audiblebooks.audible_api import (
-    CACHE_MAX_AGE_SECONDS, AudibleApi, AudibleError, Chapter, ChapterCutter, License,
-    book_from_item, chapters_from_metadata, license_from_response, parse_asin, run_ffmpeg,
+    AudibleApi, AudibleError, Chapter, License,
+    book_from_item, chapters_from_metadata, license_from_response, parse_asin,
 )
+from audiblebooks.cutter import CACHE_MAX_AGE_SECONDS, ChapterCutter, run_ffmpeg
 
 
 # --- parse_asin --------------------------------------------------------------
@@ -288,6 +289,76 @@ def test_cutter_failed_decrypt_leaves_no_files(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def _authored(asin, title, *authors):
+    return {"asin": asin, "title": title, "authors": [dict(a) for a in authors]}
+
+
+def test_book_keeps_author_ids_and_pdf_flag():
+    book = book_from_item({**_authored("B000000001", "X", {"name": "Tolkien", "asin": "B000AUTHOR"},
+                                        {"name": "Ohne Seite"}), "pdf_url": "https://x/pdf"})
+    assert book.author_ids == ["B000AUTHOR", "name:Ohne Seite"]
+    assert book.has_pdf is True
+    assert book_from_item({"asin": "B000000002"}).has_pdf is False
+
+
+def test_authors_and_books_by_author():
+    client = FakeClient(pages=[[
+        _authored("B000000001", "Der Hobbit", {"name": "J. R. R. Tolkien", "asin": "B000AUTHOR"}),
+        _authored("B000000002", "Silmarillion", {"name": "J. R. R. Tolkien", "asin": "B000AUTHOR"}),
+        _authored("B000000003", "Momo", {"name": "Michael Ende"}),
+    ]])
+    api = AudibleApi(client, decrypt_voucher=None)
+    assert api.authors("tolkien", 10) == [("B000AUTHOR", "J. R. R. Tolkien", 2)]
+    assert [a[0] for a in api.authors("", 10)] == ["B000AUTHOR", "name:Michael Ende"]
+    name, books = api.books_by_author("B000AUTHOR")
+    assert name == "J. R. R. Tolkien" and [b.asin for b in books] == ["B000000001", "B000000002"]
+    assert [b.asin for b in api.books_by_author("name:Michael Ende")[1]] == ["B000000003"]
+    assert len(api.books_by_author("library")[1]) == 3
+    with pytest.raises(AudibleError, match="No books by author"):
+        api.books_by_author("B000NOBODY")
+
+
+def test_pdf_link_follows_the_signed_redirect():
+    import types
+
+    class Session:
+        def __init__(self, status, location=None):
+            self.status, self.location, self.calls = status, location, []
+
+        def get(self, url, follow_redirects):
+            self.calls.append((url, follow_redirects))
+            return types.SimpleNamespace(status_code=self.status, headers={"location": self.location} if self.location else {})
+
+    client = FakeClient()
+    client.auth = types.SimpleNamespace(locale=types.SimpleNamespace(domain="de"))
+    client.session = Session(302, "https://cdn.example/x.pdf?sig=1")
+    api = AudibleApi(client, decrypt_voucher=None)
+    assert api.pdf_link("B000000001") == "https://cdn.example/x.pdf?sig=1"
+    assert client.session.calls == [("https://www.audible.de/companion-file/B000000001", False)]
+    client.session = Session(404)
+    assert api.pdf_link("B000000001") is None
+
+
+def test_pdf_link_ignores_a_redirect_to_the_sign_in_page():
+    """Regression (review): a redirect to the Amazon sign-in would be saved as Booklet.pdf."""
+    import types
+
+    class Session:
+        def __init__(self, location):
+            self.location = location
+
+        def get(self, url, follow_redirects):
+            return types.SimpleNamespace(status_code=302, headers={"location": self.location})
+
+    client = FakeClient()
+    client.auth = types.SimpleNamespace(locale=types.SimpleNamespace(domain="de"))
+    api = AudibleApi(client, decrypt_voucher=None)
+    for location in ("https://www.amazon.de/ap/signin?openid.return_to=x", "/companion-file/B000000001",
+                     "http://cdn.example/x.pdf", "https://www.audible.de/signin?x=1"):
+        client.session = Session(location)
+        assert api.pdf_link("B000000001") is None, location
+
+
 def test_library_requests_genres():
     """Regression (review): category_ladders only comes back when its response group is asked for."""
     from audiblebooks.audible_api import LIBRARY_RESPONSE_GROUPS
@@ -377,6 +448,39 @@ def test_real_ffmpeg_cuts_chapter_to_mp3(tmp_path):
 
     assert _ffprobe(out, "stream=codec_name") == "mp3"
     assert abs(float(_ffprobe(out, "format=duration")) - 1.0) < 0.1
+
+
+def test_real_ffmpeg_pads_very_short_chapters_past_the_core_limit(tmp_path):
+    """Regression (live test 2026-12-03): "Dedication" (a few seconds) was dropped as < 100 KB."""
+    from audiblebooks.cutter import CORE_MIN_FILE_BYTES
+
+    source = tmp_path / "source.m4a"
+    run_ffmpeg(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+                "-c:a", "aac", str(source)])
+    cutter = ChapterCutter(cache_dir=str(tmp_path / "cache"), downloader=lambda url, t: shutil.copyfile(source, t))
+    out = cutter.cut("B000000001", Chapter(0, "Dedication", 0, 2000), 2, lambda: License("u", None, None))
+    assert os.path.getsize(out) >= CORE_MIN_FILE_BYTES
+    assert _ffprobe(out, "stream=codec_name") == "mp3"
+    assert abs(float(_ffprobe(out, "format=duration")) - 2.0) < 0.15
+
+
+def test_real_ffmpeg_whole_book_keeps_audio_and_gets_chapter_marks(tmp_path):
+    source = tmp_path / "source.m4a"
+    run_ffmpeg(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                "-c:a", "aac", str(source)])
+    cutter = ChapterCutter(cache_dir=str(tmp_path / "cache"), downloader=lambda url, t: shutil.copyfile(source, t))
+    chapters = [Chapter(0, "Eins; mit = Zeichen", 0, 2000), Chapter(1, "Zwei", 2000, 4000)]
+    out = cutter.whole_book("B000000001", "Der Hobbit", chapters, lambda: License("u", None, None))
+
+    assert _ffprobe(out, "stream=codec_name") == "aac"
+    assert abs(float(_ffprobe(out, "format=duration")) - 6.0) < 0.2
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", out],
+                           capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    import json
+    marks = json.loads(probe)["chapters"]
+    assert [m["tags"]["title"] for m in marks] == ["Eins; mit = Zeichen", "Zwei"]
+    assert [round(float(m["start_time"])) for m in marks] == [0, 2]
+    assert sorted(os.listdir(tmp_path / "cache")) == [os.path.basename(out)]  # book and metadata file gone
 
 
 def test_run_ffmpeg_reports_error_tail():

@@ -1,8 +1,10 @@
-"""Audible module for OrpheusDL: downloads books from your own library as MP3 per chapter.
+"""Audible module for OrpheusDL: downloads books from your own library.
 
-A book is an album, each chapter a track. The first use opens the Amazon login
-in the browser (GUI dialog `audible_oauth_flow`, else a console prompt); the
-registered device is stored in `auth_file` and reused from then on.
+A book is an album; its tracks are the chapters as MP3 (default) or, with
+output_format = m4b, the whole book as one file with chapter marks. An author
+is an artist; the artist "library" is the whole library. The first use opens
+the Amazon login in the browser (GUI dialog `audible_oauth_flow`, else a console
+prompt); the registered device is stored in `auth_file` and reused from then on.
 """
 
 import json
@@ -12,12 +14,13 @@ from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from utils.models import (
-    AlbumInfo, CodecEnum, CodecOptions, DownloadEnum, DownloadTypeEnum, ManualEnum,
+    AlbumInfo, ArtistInfo, CodecEnum, CodecOptions, DownloadEnum, DownloadTypeEnum, ManualEnum,
     MediaIdentification, ModuleController, ModuleInformation, ModuleModes,
     QualityEnum, SearchResult, Tags, TrackDownloadInfo, TrackInfo,
 )
 
-from .audible_api import AudibleApi, AudibleError, Book, ChapterCutter, parse_asin
+from .audible_api import AudibleApi, AudibleError, Book, parse_asin, parse_author_link
+from .cutter import ChapterCutter
 
 module_information = ModuleInformation(
     service_name='Audible',
@@ -26,6 +29,7 @@ module_information = ModuleInformation(
         'locale': 'de',
         'auth_file': './config/audible-auth.json',
         'mp3_bitrate': '128k',
+        'output_format': 'mp3',  # mp3 = one MP3 per chapter, m4b = whole book with chapter marks
     },
     netlocation_constant='audible',
     test_url='https://www.audible.de/pd/B004V0JJZS',
@@ -34,17 +38,24 @@ module_information = ModuleInformation(
 )
 
 GUI_LOGIN_HANDLER = 'audible_oauth_flow'
+WHOLE_BOOK = 'book'  # track id suffix for the whole book (m4b)
+# Album id suffix for books from an author or library list. The core reads all of them up front and
+# keeps the AlbumInfo for hours, longer than the signed PDF link lives, so these skip the PDF.
+LISTED = '@list'
 
 
-def track_id_for(asin: str, index: int) -> str:
+def track_id_for(asin: str, index) -> str:
     return f'{asin}:{index}'
 
 
 def split_track_id(track_id: str):
-    asin, _, index = track_id.partition(':')
-    if not index.isdigit():
+    """(asin, chapter index) or (asin, None) for the whole book."""
+    asin, _, part = track_id.partition(':')
+    if part == WHOLE_BOOK:
+        return asin, None
+    if not part.isdigit():
         raise AudibleError(f'Not an Audible chapter id: {track_id}')
-    return asin, int(index)
+    return asin, int(part)
 
 
 def _config_dir(data_folder: str) -> str:
@@ -80,6 +91,7 @@ class ModuleInterface:
         self.locale = (settings.get('locale') or 'de').strip()
         self.auth_file = _resolve_path(settings.get('auth_file') or './config/audible-auth.json',
                                        module_controller.data_folder)
+        self.whole_books = str(settings.get('output_format') or 'mp3').strip().lower() == 'm4b'
         self._api = api
         self._api_lock = threading.Lock()  # search and download may start the first login together
         self._cutter = cutter or ChapterCutter(
@@ -129,9 +141,18 @@ class ModuleInterface:
                 self._api = AudibleApi(client, lambda lr: decrypt_voucher_from_licenserequest(auth, lr))
             return self._api
 
+    def _fail(self, what: str, error: Exception):
+        """Every failure reaches the core as the module error, with a readable message."""
+        if isinstance(error, self.exception):
+            return error
+        return self.exception(f'{what}: {error}')
+
     # --- lookup ------------------------------------------------------------
 
     def custom_url_parse(self, link: str) -> Optional[MediaIdentification]:
+        author = parse_author_link(link)
+        if author:
+            return MediaIdentification(media_type=DownloadTypeEnum.artist, media_id=author)
         asin = parse_asin(link)
         if not asin:
             return None
@@ -141,50 +162,73 @@ class ModuleInterface:
             return MediaIdentification(media_type=DownloadTypeEnum.track, media_id=track_id_for(asin, int(chapter)))
         return MediaIdentification(media_type=DownloadTypeEnum.album, media_id=asin)
 
-    def _fail(self, what: str, error: Exception):
-        """Every failure reaches the core as the module error, with a readable message."""
-        if isinstance(error, self.exception):
-            return error
-        return self.exception(f'{what}: {error}')
-
     def search(self, query_type: DownloadTypeEnum, query: str, track_info: TrackInfo = None, limit: int = 10):
-        # Hits are books (albums); chapters are the tracks inside a book.
-        if query_type is not DownloadTypeEnum.album:
-            return []
+        # Books are albums (chapters are the tracks inside), authors are artists.
         try:
-            books = self.api().search(query, limit)
+            if query_type is DownloadTypeEnum.album:
+                return [self._book_result(book) for book in self.api().search(query, limit)]
+            if query_type is DownloadTypeEnum.artist:
+                return [
+                    SearchResult(result_id=aid, name=name, additional=[f'{count} book' + ('s' if count > 1 else '')])
+                    for aid, name, count in self.api().authors(query, limit)
+                ]
         except Exception as e:
             raise self._fail('Audible search', e)
-        return [
-            SearchResult(
-                result_id=book.asin,
-                name=book.title,
-                artists=book.authors,
-                year=str(book.release_year) if book.release_year else None,
-                duration=book.runtime_seconds,
-                image_url=book.cover_url,
-                additional=[f"read by {', '.join(book.narrators)}"] if book.narrators else None,
-            )
-            for book in books
-        ]
+        return []
+
+    @staticmethod
+    def _book_result(book: Book) -> SearchResult:
+        return SearchResult(
+            result_id=book.asin,
+            name=book.title,
+            artists=book.authors,
+            year=str(book.release_year) if book.release_year else None,
+            duration=book.runtime_seconds,
+            image_url=book.cover_url,
+            additional=[f"read by {', '.join(book.narrators)}"] if book.narrators else None,
+        )
+
+    def get_artist_info(self, artist_id: str, get_credited_albums: bool = True, data: Dict = None,
+                        **kwargs) -> ArtistInfo:
+        try:
+            name, books = self.api().books_by_author(artist_id)
+        except Exception as e:
+            raise self._fail(f'Audible author {artist_id}', e)
+        return ArtistInfo(name=name, artist_id=artist_id, albums=[b.asin + LISTED for b in books])
+
+    def _booklet(self, api: AudibleApi, book: Book) -> Optional[str]:
+        if not book.has_pdf:
+            return None
+        try:
+            return api.pdf_link(book.asin)
+        except Exception:
+            return None  # the audio still downloads without the PDF
 
     def get_album_info(self, album_id: str, data: Dict = None, **kwargs) -> AlbumInfo:
+        listed = album_id.endswith(LISTED)
+        album_id = album_id.removesuffix(LISTED)
         try:
             api = self.api()
             book = api.book(album_id)
             chapters = api.chapters(album_id)
         except Exception as e:
             raise self._fail(f'Audible book {album_id}', e)
+        if self.whole_books:
+            tracks = [track_id_for(book.asin, WHOLE_BOOK)]
+        else:
+            tracks = [track_id_for(book.asin, c.index) for c in chapters]
         return AlbumInfo(
             name=book.title,
             artist=', '.join(book.authors),
-            artist_id=None,
+            artist_id=book.author_ids[0] if book.author_ids else None,
             id=book.asin,
-            tracks=[track_id_for(book.asin, c.index) for c in chapters],
+            tracks=tracks,
             release_year=book.release_year,
             duration=sum(c.length_ms for c in chapters) // 1000,
             cover_url=book.cover_url,
-            description=book.description,
+            # m4b books are singles sharing one folder: Booklet.pdf and description.txt would collide.
+            booklet_url=None if listed or self.whole_books else self._booklet(api, book),
+            description=None if self.whole_books else book.description,
             label=book.publisher,
         )
 
@@ -195,29 +239,35 @@ class ModuleInterface:
             asin, index = split_track_id(track_id)
             book: Book = api.book(asin)
             chapters = api.chapters(asin)
-            chapter = chapters[index]
+            chapter = chapters[index] if index is not None else None
         except Exception as e:
             raise self._fail(f'Audible chapter {track_id}', e)
+        if chapter is None:  # whole book
+            name, number, total = book.title, 1, 1
+            duration_ms, codec = sum(c.length_ms for c in chapters), CodecEnum.AAC
+        else:
+            name, number, total = chapter.title, index + 1, len(chapters)
+            duration_ms, codec = chapter.length_ms, CodecEnum.MP3
         return TrackInfo(
-            name=chapter.title,
+            name=name,
             album=book.title,
             album_id=asin,
             artists=book.authors,
             tags=Tags(
                 album_artist=', '.join(book.authors),
                 composer=', '.join(book.narrators) or None,
-                track_number=index + 1,
-                total_tracks=len(chapters),
+                track_number=number,
+                total_tracks=total,
                 release_date=book.release_date,
                 genres=book.genres,
                 description=book.description,
                 label=book.publisher,
                 comment=f'Series: {book.series}' if book.series else None,
             ),
-            codec=CodecEnum.MP3,
+            codec=codec,
             cover_url=book.cover_url or '',
             release_year=book.release_year,
-            duration=chapter.length_ms // 1000,
+            duration=duration_ms // 1000,
             id=track_id,
             sample_rate=44.1,
             download_extra_kwargs={'track_id': track_id},
@@ -231,11 +281,13 @@ class ModuleInterface:
             api = self.api()
             asin, index = split_track_id(track_id)
             chapters = api.chapters(asin)
-            path = self._cutter.cut(asin, chapters[index], len(chapters), lambda: api.license(asin))
+            get_license = lambda: api.license(asin)  # noqa: E731
+            if index is None:
+                path = self._cutter.whole_book(asin, api.book(asin).title, chapters, get_license)
+                codec = CodecEnum.AAC
+            else:
+                path = self._cutter.cut(asin, chapters[index], len(chapters), get_license)
+                codec = CodecEnum.MP3
         except Exception as e:
             raise self._fail(f'Audible download {track_id}', e)
-        return TrackDownloadInfo(
-            download_type=DownloadEnum.TEMP_FILE_PATH,
-            temp_file_path=path,
-            different_codec=CodecEnum.MP3,
-        )
+        return TrackDownloadInfo(download_type=DownloadEnum.TEMP_FILE_PATH, temp_file_path=path, different_codec=codec)

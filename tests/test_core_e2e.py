@@ -8,7 +8,7 @@ from pathlib import Path
 
 from conftest import CORE, REPO
 
-MODULE_FILES = ("__init__.py", "interface.py", "audible_api.py")
+MODULE_FILES = ("__init__.py", "interface.py", "audible_api.py", "cutter.py")
 
 
 def _probe(path):
@@ -21,7 +21,7 @@ def _probe(path):
     return dict(line.split("=", 1) for line in out.strip().splitlines())
 
 
-def test_core_downloads_book_as_mp3_per_chapter(tmp_path):
+def _run_core(tmp_path, *mode):
     core = tmp_path / "core"
     shutil.copytree(CORE, core, ignore=shutil.ignore_patterns(".git", "config", "__pycache__"))
     target = core / "modules" / "audiblebooks"
@@ -31,11 +31,34 @@ def test_core_downloads_book_as_mp3_per_chapter(tmp_path):
 
     out = tmp_path / "out"
     result = subprocess.run(
-        [sys.executable, "-X", "utf8", str(REPO / "tests" / "e2e" / "run_core_download.py"), str(out)],
+        [sys.executable, "-X", "utf8", str(REPO / "tests" / "e2e" / "run_core_download.py"), str(out), *mode],
         cwd=core, capture_output=True, text=True, encoding="utf-8", timeout=300,
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    return out, result
 
+
+def test_core_downloads_whole_book_as_m4b_with_chapter_marks(tmp_path):
+    out, result = _run_core(tmp_path, "m4b")
+    # A one-track album is saved like a single: "<author> - <title>.m4a" in the download folder.
+    files = list((out / "music").glob("*.m4a"))
+    assert [f.name for f in files] == ["J. R. R. Tolkien - Der Hobbit.m4a"], result.stdout[-2000:]
+    info = _probe(files[0])
+    audio_codec = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name",
+         "-of", "csv=p=0", str(files[0])], capture_output=True, text=True, encoding="utf-8", check=True,
+    ).stdout.split()
+    assert audio_codec == ["aac"]  # one audio stream, not re-encoded (the chapter marks are a data stream)
+    assert abs(float(info["duration"]) - 22.0) < 0.3
+    assert info["TAG:album"] == "Der Hobbit"
+    chapters = subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "csv=p=0", str(files[0])],
+                              capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    assert "Prolog" in chapters and "Eine unerwartete Gesellschaft" in chapters  # survive the core's tagging
+    assert os.listdir(out / "_work" / "cache") == []
+
+
+def test_core_downloads_book_as_mp3_per_chapter(tmp_path):
+    out, result = _run_core(tmp_path)
     album = out / "music" / "J. R. R. Tolkien" / "Der Hobbit"
     files = sorted(p.name for p in album.glob("*.mp3"))
     assert files == ["01. J. R. R. Tolkien - Prolog.mp3",
