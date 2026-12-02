@@ -30,16 +30,31 @@ def _controller(tmp_path, settings=None, handlers=None):
 
 BOOK = Book(asin="B000000001", title="Der Hobbit", authors=["Tolkien"], narrators=["Heidenreich"],
             publisher="Hörverlag", release_date="2011-03-14", cover_url="c.jpg", runtime_seconds=600,
-            description="Bilbo", genres=["Fantasy"], series="Mittelerde")
+            description="Bilbo", genres=["Fantasy"], series="Mittelerde",
+            author_ids=["B000AUTHOR"], has_pdf=True)
 CHAPTERS = [Chapter(0, "Prolog", 0, 60_000), Chapter(1, "Kapitel 1", 60_000, 540_000)]
 
 
 class FakeApi:
-    def __init__(self):
+    def __init__(self, pdf="https://cdn.example/booklet.pdf"):
         self.licenses = 0
+        self.pdf = pdf
 
     def search(self, query, limit):
         return [BOOK][:limit]
+
+    def authors(self, query, limit):
+        return [("B000AUTHOR", "Tolkien", 1), ("name:Unbekannt", "Unbekannt", 2)][:limit]
+
+    def books_by_author(self, author):
+        if author not in ("B000AUTHOR", "library"):
+            raise AudibleError("no books")
+        return ("Tolkien" if author != "library" else "Audible library"), [BOOK]
+
+    def pdf_link(self, asin):
+        if isinstance(self.pdf, Exception):
+            raise self.pdf
+        return self.pdf
 
     def book(self, asin):
         if asin != BOOK.asin:
@@ -63,20 +78,88 @@ class FakeCutter:
         self.calls.append((asin, chapter.index, total, get_license()))
         return f"/tmp/{asin}-{chapter.index}.mp3"
 
+    def whole_book(self, asin, title, chapters, get_license):
+        self.calls.append((asin, "book", title, len(chapters), get_license()))
+        return f"/tmp/{asin}-book.m4a"
+
 
 @pytest.fixture
 def module(tmp_path):
     return ModuleInterface(_controller(tmp_path), api=FakeApi(), cutter=FakeCutter())
 
 
+@pytest.fixture
+def m4b_module(tmp_path):
+    settings = {"auth_file": str(tmp_path / "config" / "auth.json"), "output_format": " M4B "}
+    return ModuleInterface(_controller(tmp_path, settings=settings), api=FakeApi(), cutter=FakeCutter())
+
+
 def test_module_information():
     assert module_information.service_name == "Audible"
     assert module_information.netlocation_constant == "audible"
-    assert set(module_information.session_settings) == {"locale", "auth_file", "mp3_bitrate"}
+    assert module_information.session_settings == {
+        "locale": "de", "auth_file": "./config/audible-auth.json", "mp3_bitrate": "128k", "output_format": "mp3",
+    }
+
+
+# --- authors, library, PDF, M4B ------------------------------------------------
+
+@pytest.mark.parametrize("link, artist_id", [
+    ("https://www.audible.de/library/titles", "library"),
+    ("https://www.audible.de/library/titles?ref=x", "library"),
+    ("https://www.audible.de/library/titles?author=B000AUTHOR", "B000AUTHOR"),
+    ("https://www.audible.de/library/titles?author=name%3AUnbekannt", "name:Unbekannt"),
+    ("https://www.audible.de/author/J-R-R-Tolkien/b000apzoqa?ref=1", "B000APZOQA"),
+])
+def test_library_and_author_links_are_artists(module, link, artist_id):
+    media = module.custom_url_parse(link)
+    assert media.media_type is DownloadTypeEnum.artist and media.media_id == artist_id
+
+
+def test_author_search(module):
+    results = module.search(DownloadTypeEnum.artist, "tolk")
+    assert [(r.result_id, r.name, r.additional) for r in results] == [
+        ("B000AUTHOR", "Tolkien", ["1 book"]), ("name:Unbekannt", "Unbekannt", ["2 books"]),
+    ]
+
+
+def test_artist_info_lists_the_authors_books(module):
+    info = module.get_artist_info("B000AUTHOR")
+    assert (info.name, info.artist_id, info.albums) == ("Tolkien", "B000AUTHOR", ["B000000001"])
+    assert module.get_artist_info("library").name == "Audible library"
+    with pytest.raises(ModuleError, match="no books"):
+        module.get_artist_info("B000NOBODY")
+
+
+def test_album_carries_the_pdf_link(module):
+    assert module.get_album_info("B000000001").booklet_url == "https://cdn.example/booklet.pdf"
+
+
+def test_pdf_failure_does_not_stop_the_book(tmp_path):
+    module = ModuleInterface(_controller(tmp_path), api=FakeApi(pdf=RuntimeError("403")), cutter=FakeCutter())
+    assert module.get_album_info("B000000001").booklet_url is None
+
+
+def test_m4b_mode_makes_the_whole_book_one_track(m4b_module):
+    album = m4b_module.get_album_info("B000000001")
+    assert album.tracks == ["B000000001:book"]
+    info = m4b_module.get_track_info("B000000001:book")
+    assert (info.name, info.codec, info.duration) == ("Der Hobbit", CodecEnum.AAC, 600)
+    assert (info.tags.track_number, info.tags.total_tracks) == (1, 1)
+    download = m4b_module.get_track_download(**info.download_extra_kwargs)
+    assert download.different_codec is CodecEnum.AAC
+    assert download.temp_file_path.endswith("B000000001-book.m4a")
+    assert m4b_module._cutter.calls == [("B000000001", "book", "Der Hobbit", 2, "license")]
+
+
+def test_chapter_link_still_gives_one_chapter_in_m4b_mode(m4b_module):
+    media = m4b_module.custom_url_parse("https://www.audible.de/pd/B000000001?chapter=0")
+    assert m4b_module.get_track_info(media.media_id).codec is CodecEnum.MP3
 
 
 def test_track_id_roundtrip_and_invalid():
     assert split_track_id(track_id_for("B000000001", 7)) == ("B000000001", 7)
+    assert split_track_id(track_id_for("B000000001", "book")) == ("B000000001", None)
     with pytest.raises(AudibleError):
         split_track_id("B000000001")
 
@@ -97,7 +180,7 @@ def test_chapter_link_downloads_only_that_chapter(module):
 def test_search_returns_books_only_for_albums(module):
     # Hits are books (albums); a track or artist id would not resolve in the core (review).
     assert module.search(DownloadTypeEnum.track, "hobbit") == []
-    assert module.search(DownloadTypeEnum.artist, "hobbit") == []
+    assert module.search(DownloadTypeEnum.playlist, "hobbit") == []
     (result,) = module.search(DownloadTypeEnum.album, "hobbit", limit=5)
     assert (result.result_id, result.name, result.artists, result.year, result.duration) == (
         "B000000001", "Der Hobbit", ["Tolkien"], "2011", 600)

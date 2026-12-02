@@ -1,8 +1,9 @@
-"""Audible access for the OrpheusDL module: library, chapters, licence, files.
+"""Audible access for the OrpheusDL module: library, authors, chapters, licence, PDF.
 
 Kept free of OrpheusDL imports so it can be tested on its own. Audible books
 are encrypted (AAXC); they are decrypted with the key and IV from the licence
 of the signed-in account, so only books in your own library can be fetched.
+Files (download, decrypt, cut) live in cutter.py.
 
 Context7: no entry for the `audible` package; API taken from the source of
 mkb79/Audible v0.13.1 (auth.py, aescipher.py) and mkb79/audible-cli (models.py).
@@ -10,19 +11,13 @@ mkb79/Audible v0.13.1 (auth.py, aescipher.py) and mkb79/audible-cli (models.py).
 
 from __future__ import annotations
 
-import atexit
-import os
 import re
-import subprocess
-import tempfile
-import threading
-import time
-from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 LIBRARY_RESPONSE_GROUPS = (
-    "category_ladders,contributors,media,product_attrs,product_desc,product_extended_attrs,series"
+    "category_ladders,contributors,media,pdf_url,product_attrs,product_desc,product_extended_attrs,series"
 )
 IMAGE_SIZES = "500,1215"
 # Same request headers as audible-cli; without them some licences are denied.
@@ -33,10 +28,8 @@ LICENSE_HEADERS = {
     "X-Device-Type-Id": "A2CZJZGLK2JJVM",
     "device_idiom": "phone",
 }
-DOWNLOAD_HEADERS = {"User-Agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"}
-# A cached book unused this long is removed. Books whose chapters were partly skipped
-# (already on disk) never reach "all chapters cut", so this is what clears them.
-CACHE_MAX_AGE_SECONDS = 30 * 60
+LIBRARY_ID = "library"  # artist id that stands for the whole library
+NAME_ID_PREFIX = "name:"  # author id for authors without an ASIN
 
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 NON_BOOK_ROUTES = {"author", "series", "narrator", "podcast", "search"}
@@ -67,6 +60,8 @@ class Book:
     description: Optional[str] = None
     genres: Optional[List[str]] = None
     series: Optional[str] = None
+    author_ids: List[str] = field(default_factory=list)  # same order as authors
+    has_pdf: bool = False
 
     @property
     def release_year(self) -> int:
@@ -103,6 +98,26 @@ def _names(entries) -> List[str]:
     return [e["name"] for e in entries or [] if e.get("name")]
 
 
+def author_id(entry: dict) -> str:
+    """Author ASIN when Audible has one, else the name (some authors have no page)."""
+    asin = (entry.get("asin") or "").strip()
+    return asin or NAME_ID_PREFIX + entry["name"]
+
+
+def parse_author_link(link: str) -> Optional[str]:
+    """Artist id from a library or author link: whole library, ?author=<id> or /author/<slug>/<ASIN>."""
+    parsed = urlparse(link.strip())
+    segments = [s for s in parsed.path.split("/") if s]
+    query = parse_qs(parsed.query)
+    if segments[:2] == ["library", "titles"] and len(segments) == 2:
+        return (query.get("author") or [LIBRARY_ID])[0]
+    if segments and segments[0].lower() == "author":
+        last = segments[-1].upper()
+        if _ASIN_RE.match(last):
+            return last
+    return None
+
+
 def _strip_html(text: Optional[str]) -> Optional[str]:
     if not text:
         return None
@@ -123,10 +138,13 @@ def book_from_item(item: dict) -> Book:
     title = item.get("title") or item["asin"]
     if item.get("subtitle"):
         title = f"{title}: {item['subtitle']}"
+    named_authors = [a for a in item.get("authors") or [] if a.get("name")]
     return Book(
         asin=item["asin"],
         title=title,
-        authors=_names(item.get("authors")) or ["Unknown"],
+        authors=[a["name"] for a in named_authors] or ["Unknown"],
+        author_ids=[author_id(a) for a in named_authors],
+        has_pdf=bool(item.get("pdf_url")),
         narrators=_names(item.get("narrators")),
         publisher=item.get("publisher_name"),
         release_date=item.get("release_date"),
@@ -222,6 +240,43 @@ class AudibleApi:
                 hits.append(book)
         return hits[:limit]
 
+    def authors(self, query: str, limit: int) -> List[Tuple[str, str, int]]:
+        """(author id, name, number of own books) for authors whose name contains all words."""
+        words = query.lower().split()
+        found: Dict[str, Tuple[str, int]] = {}
+        for book in self.library():
+            for aid, name in zip(book.author_ids, book.authors):
+                if all(w in name.lower() for w in words):
+                    _, count = found.get(aid, (name, 0))
+                    found[aid] = (name, count + 1)
+        ranked = sorted(found.items(), key=lambda kv: (-kv[1][1], kv[1][0].lower()))
+        return [(aid, name, count) for aid, (name, count) in ranked[:limit]]
+
+    def books_by_author(self, author: str) -> Tuple[str, List[Book]]:
+        """(display name, books) for an artist id: LIBRARY_ID, an author ASIN or name:<Name>."""
+        books = self.library()
+        if author == LIBRARY_ID:
+            return "Audible library", books
+        mine = [b for b in books if author in b.author_ids]
+        if not mine:
+            raise AudibleError(f"No books by author {author} in your Audible library.")
+        name = mine[0].authors[mine[0].author_ids.index(author)]
+        return name, mine
+
+    def pdf_link(self, asin: str) -> Optional[str]:
+        """Direct link to the companion PDF, or None.
+
+        The companion-file page needs the signed-in device; it redirects to a
+        time-limited file link that OrpheusDL can then fetch without login.
+        """
+        domain = self._client.auth.locale.domain
+        resp = self._client.session.get(
+            f"https://www.audible.{domain}/companion-file/{asin}", follow_redirects=False
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            return resp.headers.get("location")
+        return None
+
     def book(self, asin: str) -> Book:
         if asin not in self._books:
             from audible.exceptions import NotFoundError
@@ -268,132 +323,3 @@ class AudibleApi:
         if content.get("status_code") != "Denied" and content.get("license_response"):
             voucher = self._decrypt_voucher(resp)
         return license_from_response(resp, voucher)
-
-
-Runner = Callable[[List[str]], None]
-Downloader = Callable[[str, str], None]
-
-
-def run_ffmpeg(cmd: List[str]) -> None:
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if result.returncode != 0:
-        tail = (result.stderr or "").strip().splitlines()[-3:]
-        raise AudibleError("ffmpeg failed: " + " | ".join(tail))
-
-
-def download_file(url: str, target: str) -> None:
-    import httpx  # dependency of the audible package
-
-    part = target + ".part"
-    with httpx.stream("GET", url, headers=DOWNLOAD_HEADERS, follow_redirects=True, timeout=60) as resp:
-        resp.raise_for_status()
-        with open(part, "wb") as fh:
-            for chunk in resp.iter_bytes(1024 * 1024):
-                fh.write(chunk)
-    os.replace(part, target)
-
-
-class ChapterCutter:
-    """Fetches and decrypts a book once, then cuts chapters out of it as MP3.
-
-    The decrypted book stays in the cache until every chapter of it was cut or it
-    was not used for CACHE_MAX_AGE_SECONDS (checked on every cut).
-    """
-
-    def __init__(
-        self,
-        ffmpeg: str = "ffmpeg",
-        bitrate: str = "128k",
-        cache_dir: Optional[str] = None,
-        runner: Runner = run_ffmpeg,
-        downloader: Downloader = download_file,
-        now: Callable[[], float] = time.time,
-    ):
-        self.ffmpeg = ffmpeg
-        self.bitrate = bitrate
-        self.cache_dir = cache_dir or os.path.join(tempfile.gettempdir(), "orpheusdl-audible")
-        self._run = runner
-        self._download = downloader
-        self._now = now
-        self._locks: Dict[str, threading.Lock] = {}
-        self._locks_guard = threading.Lock()
-        self._done: Dict[str, set] = {}
-        os.makedirs(self.cache_dir, exist_ok=True)
-        self.remove_stale()
-        # A book whose chapters were partly skipped is not "all cut"; never leave
-        # a decrypted copy behind when the app ends.
-        atexit.register(self.clear)
-
-    def clear(self) -> None:
-        for name in os.listdir(self.cache_dir):
-            if name.endswith((".m4a", ".aaxc", ".src", ".part", ".mp3")):
-                try:
-                    os.remove(os.path.join(self.cache_dir, name))
-                except OSError:
-                    pass
-
-    def remove_stale(self) -> None:
-        for name in os.listdir(self.cache_dir):
-            path = os.path.join(self.cache_dir, name)
-            try:
-                if os.path.isfile(path) and self._now() - os.path.getmtime(path) > CACHE_MAX_AGE_SECONDS:
-                    os.remove(path)
-            except OSError:
-                pass  # in use by another download or already gone
-
-    def _lock(self, asin: str) -> threading.Lock:
-        with self._locks_guard:
-            return self._locks.setdefault(asin, threading.Lock())
-
-    def book_path(self, asin: str) -> str:
-        return os.path.join(self.cache_dir, f"{asin}.m4a")
-
-    def _ensure_book(self, asin: str, get_license: Callable[[], License]) -> str:
-        book = self.book_path(asin)
-        if os.path.isfile(book):
-            os.utime(book, (self._now(), self._now()))  # in use: keep it out of remove_stale
-            return book
-        lic = get_license()
-        raw = os.path.join(self.cache_dir, f"{asin}.aaxc" if lic.key else f"{asin}.src")
-        try:
-            self._download(lic.url, raw)
-            cmd = [self.ffmpeg, "-y", "-v", "error"]
-            if lic.key:
-                cmd += ["-audible_key", lic.key, "-audible_iv", lic.iv]
-            # Decrypt without re-encoding; chapters are encoded to MP3 later.
-            cmd += ["-i", raw, "-map", "0:a", "-c", "copy", "-f", "mp4", book + ".part"]
-            self._run(cmd)
-            os.replace(book + ".part", book)
-        finally:
-            for leftover in (raw, raw + ".part", book + ".part"):
-                if os.path.isfile(leftover):
-                    os.remove(leftover)
-        os.utime(book, (self._now(), self._now()))
-        return book
-
-    def cut(self, asin: str, chapter: Chapter, total: int, get_license: Callable[[], License]) -> str:
-        """Return the path of a temporary MP3 with this chapter."""
-        with self._lock(asin):
-            book = self._ensure_book(asin, get_license)
-            self.remove_stale()
-            fd, out = tempfile.mkstemp(prefix=f"{asin}-{chapter.index + 1:03d}-", suffix=".mp3", dir=self.cache_dir)
-            os.close(fd)
-            try:
-                self._run([
-                    self.ffmpeg, "-y", "-v", "error",
-                    "-ss", f"{chapter.start_ms / 1000:.3f}",
-                    "-i", book,
-                    "-t", f"{chapter.length_ms / 1000:.3f}",
-                    "-map", "0:a", "-map_metadata", "-1",
-                    "-c:a", "libmp3lame", "-b:a", self.bitrate,
-                    out,
-                ])
-            except Exception:
-                os.remove(out)
-                raise
-            done = self._done.setdefault(asin, set())
-            done.add(chapter.index)
-            if len(done) >= total:
-                os.remove(book)
-                self._done.pop(asin, None)
-            return out

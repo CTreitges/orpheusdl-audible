@@ -22,12 +22,17 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 | `locale` | `de` | Audible marketplace (`de`, `us`, `uk`, `fr`, …) |
 | `auth_file` | `./config/audible-auth.json` | Registered device; created on the first login |
 | `mp3_bitrate` | `128k` | MP3 bitrate per chapter |
+| `output_format` | `mp3` | `mp3`: one MP3 per chapter (re-encoded, plays everywhere). `m4b`: the whole book as one `.m4a` with chapter marks, original audio (no re-encoding), saved as `<author> - <title>.m4a` |
 
 ## Use
 
-- Paste a book link (`https://www.audible.de/pd/…/B0…`) or search with type **album** (title, author,
-  narrator or series; searches your library, every hit is a book). A link with `?chapter=<index>`
-  (0-based) downloads only that chapter.
+- Search with type **album** (title, author, narrator or series; searches your library, every hit is a book)
+  or type **artist** (your authors; open one to see their books).
+- Links: a book (`https://www.audible.de/pd/…/B0…`), one chapter (`…/pd/<ASIN>?chapter=<index>`, 0-based),
+  your whole library (`https://www.audible.de/library/titles`), the books of one author in your library
+  (`…/library/titles?author=<author id>` or an author page `…/author/<name>/<ASIN>`).
+- Companion PDFs are saved as `Booklet.pdf` next to the book when Audible has one.
+- Multi-part books download as one book.
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
   If that file gets damaged, delete it and sign in again.
@@ -35,8 +40,9 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
   The decrypted copy sits in the temp folder `orpheusdl-audible` and is removed when all chapters are cut,
   when the module is used again after 30 minutes without use, or when the app closes.
 
-Only books you own can be downloaded. Chapters shorter than about 6 seconds are dropped by OrpheusDL
-(it treats files under 100 KB as broken). Multi-part books and podcasts are not supported yet.
+Only books you own can be downloaded (Plus catalogue titles while the subscription runs). OrpheusDL
+treats files under 100 KB as broken, so very short chapters get empty tag space added. Podcasts are not
+supported.
 
 ## Tests
 
