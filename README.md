@@ -31,7 +31,9 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 - Links: a book (`https://www.audible.de/pd/…/B0…`), one chapter (`…/pd/<ASIN>?chapter=<index>`, 0-based),
   your whole library (`https://www.audible.de/library/titles`), the books of one author in your library
   (`…/library/titles?author=<author id>` or an author page `…/author/<name>/<ASIN>`).
-- Companion PDFs are saved as `Booklet.pdf` next to the book when Audible has one.
+- Companion PDFs are saved as `Booklet.pdf` in the book's folder when Audible has one. Only for a single book
+  in `mp3` mode: author and library downloads skip them (the signed link expires before the core gets to
+  later books), and `m4b` books share one folder.
 - Multi-part books download as one book.
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
