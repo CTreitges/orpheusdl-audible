@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    env:
+      # Same core revision as OrpheusDL-GUI's build-release.yml
+      ORPHEUS_REF: d8f339e497b414ed60080fff1cdd63a90f46b285
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: |
+          git clone https://github.com/bascurtiz/OrpheusDL "$RUNNER_TEMP/core"
+          git -C "$RUNNER_TEMP/core" checkout --quiet "$ORPHEUS_REF"
+      # Module deps plus what the core needs to import and download (tests/test_core_e2e.py)
+      - run: pip install -r requirements.txt pytest requests aiohttp aiofiles tqdm Pillow mutagen ffmpeg-python m3u8 defusedxml pycryptodomex protobuf
+      - run: python -m pytest -q
+        env:
+          ORPHEUSDL_CORE: ${{ runner.temp }}/core
