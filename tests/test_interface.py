@@ -17,8 +17,9 @@ class ModuleError(Exception):
 
 
 def _controller(tmp_path, settings=None, handlers=None):
-    data = tmp_path / "data"
-    data.mkdir(exist_ok=True)
+    # Same layout as the core: data_folder = config/modules/<module>, settings in config/settings.json.
+    data = tmp_path / "config" / "modules" / "audiblebooks"
+    data.mkdir(parents=True, exist_ok=True)
     return types.SimpleNamespace(
         module_settings=settings or {"auth_file": str(tmp_path / "config" / "auth.json")},
         data_folder=str(data),
@@ -86,8 +87,9 @@ def test_custom_url_parse(module):
     assert module.custom_url_parse("https://www.audible.de/search?keywords=x") is None
 
 
-def test_search_returns_books_only_for_albums(module):
-    assert module.search(DownloadTypeEnum.track, "hobbit") == []
+def test_search_returns_books_for_any_search_type(module):
+    # The GUI turns every hit into a book link, so a track search finds books too.
+    assert [r.result_id for r in module.search(DownloadTypeEnum.track, "hobbit")] == ["B000000001"]
     (result,) = module.search(DownloadTypeEnum.album, "hobbit", limit=5)
     assert (result.result_id, result.name, result.artists, result.year, result.duration) == (
         "B000000001", "Der Hobbit", ["Tolkien"], "2011", 600)
@@ -181,6 +183,74 @@ def test_failed_login_becomes_module_error(tmp_path, monkeypatch):
     module = ModuleInterface(_controller(tmp_path), cutter=FakeCutter())
     with pytest.raises(ModuleError, match="Audible login failed: captcha"):
         module.api()
+
+
+def test_cancelled_login_dialog_gives_a_clear_error(tmp_path, monkeypatch):
+    def fake_external(cls, locale, login_url_callback):
+        login_url_callback("https://login.example")  # the lib would fail on the empty answer
+        pytest.fail("must stop before the lib parses an empty URL")
+
+    monkeypatch.setattr(audible.Authenticator, "from_login_external", classmethod(fake_external))
+    controller = _controller(tmp_path, handlers={interface.GUI_LOGIN_HANDLER: lambda url, name: ""})
+    module = ModuleInterface(controller, cutter=FakeCutter())
+    with pytest.raises(ModuleError, match="Audible login cancelled"):
+        module.api()
+
+
+def test_broken_auth_file_names_the_file(tmp_path, monkeypatch):
+    auth_file = tmp_path / "config" / "auth.json"
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    auth_file.write_text("not json")
+
+    def boom(cls, f):
+        raise ValueError("Expecting value")
+
+    monkeypatch.setattr(audible.Authenticator, "from_file", classmethod(boom))
+    module = ModuleInterface(_controller(tmp_path), cutter=FakeCutter())
+    with pytest.raises(ModuleError, match=r"auth\.json .*delete the file to sign in again"):
+        module.api()
+
+
+def test_concurrent_first_use_logs_in_once(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    logins = []
+
+    def slow_login(cls, locale, login_url_callback):
+        logins.append(1)
+        time.sleep(0.2)
+        return FakeAuth()
+
+    monkeypatch.setattr(audible.Authenticator, "from_login_external", classmethod(slow_login))
+    monkeypatch.setattr(audible, "Client", lambda auth: object())
+    module = ModuleInterface(_controller(tmp_path), cutter=FakeCutter())
+    threads = [threading.Thread(target=module.api) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(logins) == 1
+
+
+@pytest.mark.parametrize("call", [
+    lambda m: m.get_album_info("B000000001"),
+    lambda m: m.get_track_info("B000000001:0"),
+    lambda m: m.get_track_download("B000000001:0"),
+    lambda m: m.search(DownloadTypeEnum.album, "x"),
+])
+def test_unexpected_errors_become_module_errors(tmp_path, call):
+    class BrokenApi(FakeApi):
+        def search(self, query, limit):
+            raise RuntimeError("HTTP 503")
+        def book(self, asin):
+            raise RuntimeError("HTTP 503")
+        def chapters(self, asin):
+            raise RuntimeError("HTTP 503")
+
+    module = ModuleInterface(_controller(tmp_path), api=BrokenApi(), cutter=FakeCutter())
+    with pytest.raises(ModuleError, match="HTTP 503"):
+        call(module)
 
 
 def test_relative_auth_file_resolves_against_config_folder(tmp_path):

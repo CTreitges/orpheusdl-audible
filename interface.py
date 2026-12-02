@@ -7,6 +7,7 @@ registered device is stored in `auth_file` and reused from then on.
 
 import json
 import os
+import threading
 from typing import Dict, Optional
 
 from utils.models import (
@@ -45,17 +46,22 @@ def split_track_id(track_id: str):
     return asin, int(index)
 
 
+def _config_dir(data_folder: str) -> str:
+    # The core passes data_folder = config/modules/<module>.
+    return os.path.join(data_folder, '..', '..')
+
+
 def _resolve_path(path: str, data_folder: str) -> str:
     if os.path.isabs(path):
         return path
     if path.startswith('./') or path.startswith('.\\'):
         return os.path.abspath(path)
-    return os.path.abspath(os.path.join(data_folder, '..', 'config', path))
+    return os.path.abspath(os.path.join(_config_dir(data_folder), path))
 
 
 def _ffmpeg_path(data_folder: str) -> str:
-    """ffmpeg from OrpheusDL's global settings, like the YouTube module."""
-    settings_path = os.path.join(data_folder, '..', 'config', 'settings.json')
+    """ffmpeg from OrpheusDL's global settings (config/settings.json)."""
+    settings_path = os.path.join(_config_dir(data_folder), 'settings.json')
     try:
         with open(settings_path, 'r', encoding='utf-8') as fh:
             value = json.load(fh).get('global', {}).get('advanced', {}).get('ffmpeg_path')
@@ -74,6 +80,7 @@ class ModuleInterface:
         self.auth_file = _resolve_path(settings.get('auth_file') or './config/audible-auth.json',
                                        module_controller.data_folder)
         self._api = api
+        self._api_lock = threading.Lock()  # search and download may start the first login together
         self._cutter = cutter or ChapterCutter(
             ffmpeg=_ffmpeg_path(module_controller.data_folder),
             bitrate=settings.get('mp3_bitrate') or '128k',
@@ -85,26 +92,41 @@ class ModuleInterface:
         import audible
 
         if os.path.isfile(self.auth_file):
-            return audible.Authenticator.from_file(self.auth_file)
+            try:
+                return audible.Authenticator.from_file(self.auth_file)
+            except Exception as e:
+                raise AudibleError(f'cannot read {self.auth_file} ({e}); delete the file to sign in again')
         handler = self.module_controller.get_gui_handler(GUI_LOGIN_HANDLER)
-        callback = (lambda url: handler(url, 'Audible')) if handler else None
-        auth = audible.Authenticator.from_login_external(locale=self.locale, login_url_callback=callback)
+        callback = None
+        if handler:
+            def callback(url):
+                response = handler(url, 'Audible')
+                if not response:
+                    raise AudibleError('Audible login cancelled')
+                return response
+        try:
+            auth = audible.Authenticator.from_login_external(locale=self.locale, login_url_callback=callback)
+        except AudibleError:
+            raise
+        except Exception as e:
+            raise AudibleError(f'Audible login failed: {e}')
         os.makedirs(os.path.dirname(self.auth_file), exist_ok=True)
         auth.to_file(self.auth_file, encryption=False)
         return auth
 
     def api(self) -> AudibleApi:
-        if self._api is None:
-            import audible
-            from audible.aescipher import decrypt_voucher_from_licenserequest
+        with self._api_lock:
+            if self._api is None:
+                import audible
+                from audible.aescipher import decrypt_voucher_from_licenserequest
 
-            try:
-                auth = self._load_auth()
-            except Exception as e:
-                raise self.exception(f'Audible login failed: {e}')
-            client = audible.Client(auth=auth)
-            self._api = AudibleApi(client, lambda lr: decrypt_voucher_from_licenserequest(auth, lr))
-        return self._api
+                try:
+                    auth = self._load_auth()
+                except Exception as e:
+                    raise self.exception(str(e))
+                client = audible.Client(auth=auth)
+                self._api = AudibleApi(client, lambda lr: decrypt_voucher_from_licenserequest(auth, lr))
+            return self._api
 
     # --- lookup ------------------------------------------------------------
 
@@ -114,10 +136,18 @@ class ModuleInterface:
             return None
         return MediaIdentification(media_type=DownloadTypeEnum.album, media_id=asin)
 
+    def _fail(self, what: str, error: Exception):
+        """Every failure reaches the core as the module error, with a readable message."""
+        if isinstance(error, self.exception):
+            return error
+        return self.exception(f'{what}: {error}')
+
     def search(self, query_type: DownloadTypeEnum, query: str, track_info: TrackInfo = None, limit: int = 10):
-        # Books are albums; chapters only exist inside a book.
-        if query_type is not DownloadTypeEnum.album:
-            return []
+        # Every hit is a book, whatever the search type: the GUI opens it as a book link.
+        try:
+            books = self.api().search(query, limit)
+        except Exception as e:
+            raise self._fail('Audible search', e)
         return [
             SearchResult(
                 result_id=book.asin,
@@ -128,16 +158,16 @@ class ModuleInterface:
                 image_url=book.cover_url,
                 additional=[f"read by {', '.join(book.narrators)}"] if book.narrators else None,
             )
-            for book in self.api().search(query, limit)
+            for book in books
         ]
 
     def get_album_info(self, album_id: str, data: Dict = None, **kwargs) -> AlbumInfo:
-        api = self.api()
         try:
+            api = self.api()
             book = api.book(album_id)
             chapters = api.chapters(album_id)
-        except AudibleError as e:
-            raise self.exception(str(e))
+        except Exception as e:
+            raise self._fail(f'Audible book {album_id}', e)
         return AlbumInfo(
             name=book.title,
             artist=', '.join(book.authors),
@@ -153,14 +183,14 @@ class ModuleInterface:
 
     def get_track_info(self, track_id: str, quality_tier: QualityEnum = None, codec_options: CodecOptions = None,
                        data: Dict = None, **kwargs) -> TrackInfo:
-        api = self.api()
         try:
+            api = self.api()
             asin, index = split_track_id(track_id)
             book: Book = api.book(asin)
             chapters = api.chapters(asin)
             chapter = chapters[index]
-        except (AudibleError, IndexError) as e:
-            raise self.exception(f'Audible chapter {track_id}: {e}')
+        except Exception as e:
+            raise self._fail(f'Audible chapter {track_id}', e)
         return TrackInfo(
             name=chapter.title,
             album=book.title,
@@ -190,13 +220,13 @@ class ModuleInterface:
 
     def get_track_download(self, track_id: str, quality_tier: QualityEnum = None, codec_options: CodecOptions = None,
                            **kwargs) -> TrackDownloadInfo:
-        api = self.api()
         try:
+            api = self.api()
             asin, index = split_track_id(track_id)
             chapters = api.chapters(asin)
             path = self._cutter.cut(asin, chapters[index], len(chapters), lambda: api.license(asin))
-        except (AudibleError, IndexError) as e:
-            raise self.exception(f'Audible download {track_id}: {e}')
+        except Exception as e:
+            raise self._fail(f'Audible download {track_id}', e)
         return TrackDownloadInfo(
             download_type=DownloadEnum.TEMP_FILE_PATH,
             temp_file_path=path,

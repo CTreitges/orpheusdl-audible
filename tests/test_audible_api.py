@@ -261,6 +261,61 @@ def test_cutter_failed_decrypt_leaves_no_files(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def test_library_requests_genres():
+    """Regression (review): category_ladders only comes back when its response group is asked for."""
+    from audiblebooks.audible_api import LIBRARY_RESPONSE_GROUPS
+    assert "category_ladders" in LIBRARY_RESPONSE_GROUPS.split(",")
+
+
+def test_book_left_by_skipped_chapters_is_removed_on_a_later_cut(tmp_path):
+    """Regression (review): the core skips existing chapters, so `done` never reaches `total`."""
+    clock = [1_000_000.0]
+    cutter = ChapterCutter(cache_dir=str(tmp_path), runner=Recorder(), downloader=_fake_download, now=lambda: clock[0])
+    cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 5, lambda: License("u", "K", "I"))
+    old_book = cutter.book_path("B000000001")
+    assert os.path.isfile(old_book)
+    os.utime(old_book, (clock[0], clock[0]))
+
+    clock[0] += CACHE_MAX_AGE_SECONDS + 1
+    cutter.cut("B000000002", Chapter(0, "A", 0, 1000), 1, lambda: License("u", "K", "I"))
+    assert not os.path.exists(old_book)
+
+
+def test_book_in_use_is_kept_fresh(tmp_path):
+    clock = [1_000_000.0]
+    cutter = ChapterCutter(cache_dir=str(tmp_path), runner=Recorder(), downloader=_fake_download, now=lambda: clock[0])
+    cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 3, lambda: License("u", "K", "I"))
+    clock[0] += CACHE_MAX_AGE_SECONDS - 10
+    cutter.cut("B000000001", Chapter(1, "B", 1000, 1000), 3, lambda: License("u", "K", "I"))
+    clock[0] += CACHE_MAX_AGE_SECONDS - 10
+    cutter.cut("B000000001", Chapter(2, "C", 2000, 1000), 3,
+               lambda: pytest.fail("book must still be cached, not fetched again"))
+
+
+def test_failed_download_leaves_no_partial_file(tmp_path):
+    def broken_download(url, target):
+        with open(target + ".part", "wb") as fh:
+            fh.write(b"half")
+        raise OSError("connection reset")
+
+    cutter = ChapterCutter(cache_dir=str(tmp_path), runner=Recorder(), downloader=broken_download)
+    with pytest.raises(OSError):
+        cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 1, lambda: License("u", "K", "I"))
+    assert os.listdir(tmp_path) == []
+
+
+def test_failed_chapter_cut_leaves_no_temp_mp3(tmp_path):
+    def runner(cmd):
+        if "libmp3lame" in cmd:
+            raise AudibleError("ffmpeg failed: disk full")
+        Recorder()(cmd)
+
+    cutter = ChapterCutter(cache_dir=str(tmp_path), runner=runner, downloader=_fake_download)
+    with pytest.raises(AudibleError, match="disk full"):
+        cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 2, lambda: License("u", "K", "I"))
+    assert sorted(os.listdir(tmp_path)) == ["B000000001.m4a"]
+
+
 def test_cutter_removes_stale_cache_files(tmp_path):
     old, fresh = tmp_path / "old.m4a", tmp_path / "fresh.m4a"
     old.write_bytes(b"x")

@@ -21,7 +21,7 @@ from typing import Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 LIBRARY_RESPONSE_GROUPS = (
-    "contributors,media,product_attrs,product_desc,product_extended_attrs,series"
+    "category_ladders,contributors,media,product_attrs,product_desc,product_extended_attrs,series"
 )
 IMAGE_SIZES = "500,1215"
 # Same request headers as audible-cli; without them some licences are denied.
@@ -33,7 +33,9 @@ LICENSE_HEADERS = {
     "device_idiom": "phone",
 }
 DOWNLOAD_HEADERS = {"User-Agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"}
-CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
+# A cached book unused this long is removed. Books whose chapters were partly skipped
+# (already on disk) never reach "all chapters cut", so this is what clears them.
+CACHE_MAX_AGE_SECONDS = 30 * 60
 
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 
@@ -282,8 +284,8 @@ def download_file(url: str, target: str) -> None:
 class ChapterCutter:
     """Fetches and decrypts a book once, then cuts chapters out of it as MP3.
 
-    The decrypted book stays in the cache until every chapter of it was cut;
-    leftovers from aborted downloads are removed after a day.
+    The decrypted book stays in the cache until every chapter of it was cut or it
+    was not used for CACHE_MAX_AGE_SECONDS (checked on every cut).
     """
 
     def __init__(
@@ -310,8 +312,11 @@ class ChapterCutter:
     def remove_stale(self) -> None:
         for name in os.listdir(self.cache_dir):
             path = os.path.join(self.cache_dir, name)
-            if os.path.isfile(path) and self._now() - os.path.getmtime(path) > CACHE_MAX_AGE_SECONDS:
-                os.remove(path)
+            try:
+                if os.path.isfile(path) and self._now() - os.path.getmtime(path) > CACHE_MAX_AGE_SECONDS:
+                    os.remove(path)
+            except OSError:
+                pass  # in use by another download or already gone
 
     def _lock(self, asin: str) -> threading.Lock:
         with self._locks_guard:
@@ -323,11 +328,12 @@ class ChapterCutter:
     def _ensure_book(self, asin: str, get_license: Callable[[], License]) -> str:
         book = self.book_path(asin)
         if os.path.isfile(book):
+            os.utime(book, (self._now(), self._now()))  # in use: keep it out of remove_stale
             return book
         lic = get_license()
         raw = os.path.join(self.cache_dir, f"{asin}.aaxc" if lic.key else f"{asin}.src")
-        self._download(lic.url, raw)
         try:
+            self._download(lic.url, raw)
             cmd = [self.ffmpeg, "-y", "-v", "error"]
             if lic.key:
                 cmd += ["-audible_key", lic.key, "-audible_iv", lic.iv]
@@ -336,26 +342,32 @@ class ChapterCutter:
             self._run(cmd)
             os.replace(book + ".part", book)
         finally:
-            for leftover in (raw, book + ".part"):
+            for leftover in (raw, raw + ".part", book + ".part"):
                 if os.path.isfile(leftover):
                     os.remove(leftover)
+        os.utime(book, (self._now(), self._now()))
         return book
 
     def cut(self, asin: str, chapter: Chapter, total: int, get_license: Callable[[], License]) -> str:
         """Return the path of a temporary MP3 with this chapter."""
         with self._lock(asin):
             book = self._ensure_book(asin, get_license)
+            self.remove_stale()
             fd, out = tempfile.mkstemp(prefix=f"{asin}-{chapter.index + 1:03d}-", suffix=".mp3", dir=self.cache_dir)
             os.close(fd)
-            self._run([
-                self.ffmpeg, "-y", "-v", "error",
-                "-ss", f"{chapter.start_ms / 1000:.3f}",
-                "-i", book,
-                "-t", f"{chapter.length_ms / 1000:.3f}",
-                "-map", "0:a", "-map_metadata", "-1",
-                "-c:a", "libmp3lame", "-b:a", self.bitrate,
-                out,
-            ])
+            try:
+                self._run([
+                    self.ffmpeg, "-y", "-v", "error",
+                    "-ss", f"{chapter.start_ms / 1000:.3f}",
+                    "-i", book,
+                    "-t", f"{chapter.length_ms / 1000:.3f}",
+                    "-map", "0:a", "-map_metadata", "-1",
+                    "-c:a", "libmp3lame", "-b:a", self.bitrate,
+                    out,
+                ])
+            except Exception:
+                os.remove(out)
+                raise
             done = self._done.setdefault(asin, set())
             done.add(chapter.index)
             if len(done) >= total:

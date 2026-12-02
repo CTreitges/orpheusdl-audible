@@ -25,13 +25,17 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 
 ## Use
 
-- Paste a book link (`https://www.audible.de/pd/…/B0…`) or search with type **album** (searches your library).
+- Paste a book link (`https://www.audible.de/pd/…/B0…`) or search (title, author, narrator or series;
+  searches your library, every hit is a whole book).
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
+  If that file gets damaged, delete it and sign in again.
 - The book is downloaded and decrypted once with the key from your account's licence, then cut into chapters.
+  The decrypted copy sits in the temp folder `orpheusdl-audible` and is removed when all chapters are cut
+  or after 30 minutes without use.
 
 Only books you own can be downloaded. Chapters shorter than about 6 seconds are dropped by OrpheusDL
-(it treats files under 100 KB as broken).
+(it treats files under 100 KB as broken). Multi-part books and podcasts are not supported yet.
 
 ## Tests
 
