@@ -31,8 +31,8 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
   If that file gets damaged, delete it and sign in again.
 - The book is downloaded and decrypted once with the key from your account's licence, then cut into chapters.
-  The decrypted copy sits in the temp folder `orpheusdl-audible` and is removed when all chapters are cut
-  or after 30 minutes without use.
+  The decrypted copy sits in the temp folder `orpheusdl-audible` and is removed when all chapters are cut,
+  when the module is used again after 30 minutes without use, or when the app closes.
 
 Only books you own can be downloaded. Chapters shorter than about 6 seconds are dropped by OrpheusDL
 (it treats files under 100 KB as broken). Multi-part books and podcasts are not supported yet.

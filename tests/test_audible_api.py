@@ -22,7 +22,13 @@ def test_parse_asin_finds_asin(link, asin):
     assert parse_asin(link) == asin
 
 
+def test_parse_asin_accepts_lower_case_book_links():
+    assert parse_asin("https://www.audible.de/pd/der-hobbit/b004v0jjzs") == "B004V0JJZS"
+
+
 @pytest.mark.parametrize("link", [
+    "https://www.audible.de/author/J-R-R-Tolkien/B000APZOQA",
+    "https://www.audible.de/series/Mittelerde/B0D1234567",
     "https://www.audible.de/library/titles",
     "https://www.audible.de/pd/Hoerbuchxyz",
     "https://www.audible.de/pd/B004V0JJZ",
@@ -180,6 +186,27 @@ def test_book_not_in_library_raises():
     api = AudibleApi(FakeClient(), decrypt_voucher=None)
     with pytest.raises(AudibleError, match="not in your Audible library"):
         api.book("B000000009")
+
+
+def test_book_not_in_library_404_gives_the_same_message():
+    import httpx
+    from audible.exceptions import NotFoundError
+
+    class NotFoundClient(FakeClient):
+        def get(self, path, **params):
+            raise NotFoundError(httpx.Response(404), {"message": "Requested product not found"})
+
+    with pytest.raises(AudibleError, match="not in your Audible library"):
+        AudibleApi(NotFoundClient(), decrypt_voucher=None).book("B000000009")
+
+
+def test_clear_removes_cached_books_at_exit(tmp_path):
+    """Regression (review): a book with skipped chapters stayed when the module was not used again."""
+    cutter = ChapterCutter(cache_dir=str(tmp_path), runner=Recorder(), downloader=_fake_download)
+    cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 5, lambda: License("u", "K", "I"))
+    assert os.path.isfile(cutter.book_path("B000000001"))
+    cutter.clear()
+    assert os.listdir(tmp_path) == []
 
 
 def test_chapters_are_cached_and_empty_raises():

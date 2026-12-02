@@ -10,6 +10,7 @@ mkb79/Audible v0.13.1 (auth.py, aescipher.py) and mkb79/audible-cli (models.py).
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import subprocess
@@ -38,6 +39,7 @@ DOWNLOAD_HEADERS = {"User-Agent": "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0"
 CACHE_MAX_AGE_SECONDS = 30 * 60
 
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
+NON_BOOK_ROUTES = {"author", "series", "narrator", "podcast", "search"}
 
 
 class AudibleError(Exception):
@@ -86,9 +88,14 @@ def parse_asin(link: str) -> Optional[str]:
     for value in parse_qs(parsed.query).get("asin", []):
         if _ASIN_RE.match(value.upper()):
             return value.upper()
-    for segment in reversed([s for s in parsed.path.split("/") if s]):
-        if _ASIN_RE.match(segment):
-            return segment
+    segments = [s for s in parsed.path.split("/") if s]
+    # Book pages end in the ASIN (/pd/<slug>/<ASIN>, /library/titles/<ASIN>);
+    # author and series pages end in an ASIN of the author or series.
+    if not segments or segments[0].lower() in NON_BOOK_ROUTES:
+        return None
+    last = segments[-1].upper()
+    if _ASIN_RE.match(last) and any(c.isdigit() for c in last):
+        return last
     return None
 
 
@@ -217,11 +224,16 @@ class AudibleApi:
 
     def book(self, asin: str) -> Book:
         if asin not in self._books:
-            resp = self._client.get(
-                f"library/{asin}",
-                response_groups=LIBRARY_RESPONSE_GROUPS,
-                image_sizes=IMAGE_SIZES,
-            )
+            from audible.exceptions import NotFoundError
+
+            try:
+                resp = self._client.get(
+                    f"library/{asin}",
+                    response_groups=LIBRARY_RESPONSE_GROUPS,
+                    image_sizes=IMAGE_SIZES,
+                )
+            except NotFoundError:
+                resp = {}
             item = resp.get("item")
             if not item:
                 raise AudibleError(f"Book {asin} is not in your Audible library.")
@@ -308,6 +320,17 @@ class ChapterCutter:
         self._done: Dict[str, set] = {}
         os.makedirs(self.cache_dir, exist_ok=True)
         self.remove_stale()
+        # A book whose chapters were partly skipped is not "all cut"; never leave
+        # a decrypted copy behind when the app ends.
+        atexit.register(self.clear)
+
+    def clear(self) -> None:
+        for name in os.listdir(self.cache_dir):
+            if name.endswith((".m4a", ".aaxc", ".src", ".part", ".mp3")):
+                try:
+                    os.remove(os.path.join(self.cache_dir, name))
+                except OSError:
+                    pass
 
     def remove_stale(self) -> None:
         for name in os.listdir(self.cache_dir):
