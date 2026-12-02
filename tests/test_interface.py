@@ -7,9 +7,9 @@ import pytest
 
 from utils.models import CodecEnum, DownloadEnum, DownloadTypeEnum
 
-from audible_books import interface
-from audible_books.audible_api import AudibleError, Book, Chapter
-from audible_books.interface import ModuleInterface, module_information, split_track_id, track_id_for
+from audiblebooks import interface
+from audiblebooks.audible_api import AudibleError, Book, Chapter
+from audiblebooks.interface import ModuleInterface, module_information, split_track_id, track_id_for
 
 
 class ModuleError(Exception):

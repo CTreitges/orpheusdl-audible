@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from audible_books.audible_api import (
+from audiblebooks.audible_api import (
     CACHE_MAX_AGE_SECONDS, AudibleApi, AudibleError, Chapter, ChapterCutter, License,
     book_from_item, chapters_from_metadata, license_from_response, parse_asin, run_ffmpeg,
 )

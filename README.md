@@ -5,17 +5,17 @@ A book is an album, every chapter a track (title, number, author, narrator as co
 
 ## Install
 
-Clone into the `modules` folder of OrpheusDL under the name `audible_books`
+Clone into the `modules` folder of OrpheusDL under the name `audiblebooks`
 (not `audible`: that name would hide the `audible` Python package the module uses):
 
 ```
-git clone https://github.com/CTreitges/orpheusdl-audible modules/audible_books
-pip install -r modules/audible_books/requirements.txt
+git clone https://github.com/CTreitges/orpheusdl-audible modules/audiblebooks
+pip install -r modules/audiblebooks/requirements.txt
 ```
 
 ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, otherwise `ffmpeg` on PATH).
 
-## Settings (`modules.audible_books`)
+## Settings (`modules.audiblebooks`)
 
 | Key | Default | Meaning |
 |-----|---------|---------|

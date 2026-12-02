@@ -1,1 +1,1 @@
-# Audible module for OrpheusDL (install as modules/audible_books)
+# Audible module for OrpheusDL (install as modules/audiblebooks)

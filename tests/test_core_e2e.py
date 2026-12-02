@@ -24,7 +24,7 @@ def _probe(path):
 def test_core_downloads_book_as_mp3_per_chapter(tmp_path):
     core = tmp_path / "core"
     shutil.copytree(CORE, core, ignore=shutil.ignore_patterns(".git", "config", "__pycache__"))
-    target = core / "modules" / "audible_books"
+    target = core / "modules" / "audiblebooks"
     target.mkdir(exist_ok=True)
     for name in MODULE_FILES:
         shutil.copy(REPO / name, target / name)

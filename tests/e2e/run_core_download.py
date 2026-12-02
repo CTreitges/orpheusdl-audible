@@ -1,7 +1,7 @@
 """E2E: the real OrpheusDL core downloads a fake Audible book (2 chapters) through the module.
 
 Only the Audible API and the CDN download are faked; core, ChapterCutter and ffmpeg are real.
-Started by test_core_e2e.py with cwd = a copy of the core that has this module in modules/audible_books.
+Started by test_core_e2e.py with cwd = a copy of the core that has this module in modules/audiblebooks.
 Usage: python -X utf8 run_core_download.py <out_dir>
 """
 import os
@@ -14,7 +14,7 @@ sys.path.insert(0, os.getcwd())
 from orpheus.core import Orpheus, orpheus_core_download  # noqa: E402
 from utils.models import DownloadTypeEnum, MediaIdentification, ModuleModes  # noqa: E402
 
-from modules.audible_books.audible_api import Book, Chapter, ChapterCutter, License  # noqa: E402
+from modules.audiblebooks.audible_api import Book, Chapter, ChapterCutter, License  # noqa: E402
 
 out_dir = os.path.abspath(sys.argv[1])
 work = os.path.join(out_dir, "_work")
@@ -36,11 +36,11 @@ class FakeApi:
 
 
 orpheus = Orpheus()
-module = orpheus.load_module("audible_books")
+module = orpheus.load_module("audiblebooks")
 module._api = FakeApi()
 module._cutter = ChapterCutter(cache_dir=os.path.join(work, "cache"),
                                downloader=lambda url, target: shutil.copyfile(source, target))
 
 no_extra_modules = {ModuleModes.lyrics: None, ModuleModes.covers: None, ModuleModes.credits: None}
-orpheus_core_download(orpheus, {"audible_books": [MediaIdentification(DownloadTypeEnum.album, "B004V0JJZS")]},
+orpheus_core_download(orpheus, {"audiblebooks": [MediaIdentification(DownloadTypeEnum.album, "B004V0JJZS")]},
                       no_extra_modules, "default", os.path.join(out_dir, "music"))
