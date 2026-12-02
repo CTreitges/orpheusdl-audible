@@ -125,7 +125,7 @@ def test_author_search(module):
 
 def test_artist_info_lists_the_authors_books(module):
     info = module.get_artist_info("B000AUTHOR")
-    assert (info.name, info.artist_id, info.albums) == ("Tolkien", "B000AUTHOR", ["B000000001"])
+    assert (info.name, info.artist_id, info.albums) == ("Tolkien", "B000AUTHOR", ["B000000001@list"])
     assert module.get_artist_info("library").name == "Audible library"
     with pytest.raises(ModuleError, match="no books"):
         module.get_artist_info("B000NOBODY")
@@ -133,6 +133,21 @@ def test_artist_info_lists_the_authors_books(module):
 
 def test_album_carries_the_pdf_link(module):
     assert module.get_album_info("B000000001").booklet_url == "https://cdn.example/booklet.pdf"
+
+
+def test_books_from_an_author_or_library_list_skip_the_pdf(module):
+    """Regression (review): the core reads every listed book up front and keeps the AlbumInfo for hours;
+    the signed PDF link expires meanwhile and an error page would be saved as Booklet.pdf."""
+    album = module.get_album_info("B000000001@list")
+    assert album.booklet_url is None
+    assert (album.id, album.tracks[0]) == ("B000000001", "B000000001:0")
+
+
+def test_m4b_mode_saves_no_booklet_or_description(m4b_module):
+    """Regression (review): m4b books are singles in one shared folder; Booklet.pdf of the first book
+    blocked the next one's and description.txt was overwritten by the last book."""
+    album = m4b_module.get_album_info("B000000001")
+    assert (album.booklet_url, album.description) == (None, None)
 
 
 def test_pdf_failure_does_not_stop_the_book(tmp_path):

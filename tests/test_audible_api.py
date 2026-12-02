@@ -339,6 +339,26 @@ def test_pdf_link_follows_the_signed_redirect():
     assert api.pdf_link("B000000001") is None
 
 
+def test_pdf_link_ignores_a_redirect_to_the_sign_in_page():
+    """Regression (review): a redirect to the Amazon sign-in would be saved as Booklet.pdf."""
+    import types
+
+    class Session:
+        def __init__(self, location):
+            self.location = location
+
+        def get(self, url, follow_redirects):
+            return types.SimpleNamespace(status_code=302, headers={"location": self.location})
+
+    client = FakeClient()
+    client.auth = types.SimpleNamespace(locale=types.SimpleNamespace(domain="de"))
+    api = AudibleApi(client, decrypt_voucher=None)
+    for location in ("https://www.amazon.de/ap/signin?openid.return_to=x", "/companion-file/B000000001",
+                     "http://cdn.example/x.pdf", "https://www.audible.de/signin?x=1"):
+        client.session = Session(location)
+        assert api.pdf_link("B000000001") is None, location
+
+
 def test_library_requests_genres():
     """Regression (review): category_ladders only comes back when its response group is asked for."""
     from audiblebooks.audible_api import LIBRARY_RESPONSE_GROUPS

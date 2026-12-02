@@ -39,6 +39,9 @@ module_information = ModuleInformation(
 
 GUI_LOGIN_HANDLER = 'audible_oauth_flow'
 WHOLE_BOOK = 'book'  # track id suffix for the whole book (m4b)
+# Album id suffix for books from an author or library list. The core reads all of them up front and
+# keeps the AlbumInfo for hours, longer than the signed PDF link lives, so these skip the PDF.
+LISTED = '@list'
 
 
 def track_id_for(asin: str, index) -> str:
@@ -191,7 +194,7 @@ class ModuleInterface:
             name, books = self.api().books_by_author(artist_id)
         except Exception as e:
             raise self._fail(f'Audible author {artist_id}', e)
-        return ArtistInfo(name=name, artist_id=artist_id, albums=[b.asin for b in books])
+        return ArtistInfo(name=name, artist_id=artist_id, albums=[b.asin + LISTED for b in books])
 
     def _booklet(self, api: AudibleApi, book: Book) -> Optional[str]:
         if not book.has_pdf:
@@ -202,6 +205,8 @@ class ModuleInterface:
             return None  # the audio still downloads without the PDF
 
     def get_album_info(self, album_id: str, data: Dict = None, **kwargs) -> AlbumInfo:
+        listed = album_id.endswith(LISTED)
+        album_id = album_id.removesuffix(LISTED)
         try:
             api = self.api()
             book = api.book(album_id)
@@ -221,8 +226,9 @@ class ModuleInterface:
             release_year=book.release_year,
             duration=sum(c.length_ms for c in chapters) // 1000,
             cover_url=book.cover_url,
-            booklet_url=self._booklet(api, book),
-            description=book.description,
+            # m4b books are singles sharing one folder: Booklet.pdf and description.txt would collide.
+            booklet_url=None if listed or self.whole_books else self._booklet(api, book),
+            description=None if self.whole_books else book.description,
             label=book.publisher,
         )
 

@@ -273,9 +273,13 @@ class AudibleApi:
         resp = self._client.session.get(
             f"https://www.audible.{domain}/companion-file/{asin}", follow_redirects=False
         )
-        if resp.status_code in (301, 302, 303, 307, 308):
-            return resp.headers.get("location")
-        return None
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return None
+        location = resp.headers.get("location") or ""
+        # Without a valid session Audible redirects to the sign-in page; that is no PDF.
+        if not location.startswith("https://") or "signin" in location.lower():
+            return None
+        return location
 
     def book(self, asin: str) -> Book:
         if asin not in self._books:
