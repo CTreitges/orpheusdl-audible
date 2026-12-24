@@ -13,6 +13,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from typing import Callable, Optional
 
 from .audible_api import AudibleError
@@ -20,6 +21,8 @@ from .audible_api import AudibleError
 ENCRYPTED_FORMAT = 'orpheusdl-audible-dpapi'
 OWNER_ONLY = 0o600
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
+TEMP_PREFIX = '.audible-auth-'
+TEMP_MAX_AGE_SECONDS = 60  # writing takes milliseconds; an older one is left from a killed program
 
 _file_lock = threading.Lock()  # two module instances of one app may load the same file together
 
@@ -79,18 +82,24 @@ class AuthStore:
 
         with _file_lock:
             content = _read(self.path)
-            encrypted = _encrypted_data(content)
-            if encrypted is not None:
-                return audible.Authenticator.from_dict(json.loads(self._decrypt(encrypted)))
-            auth = audible.Authenticator.from_file(self.path)
+            if _encrypted_data(content) is not None:
+                return self._load_encrypted(content)
+            try:
+                auth = audible.Authenticator.from_file(self.path)
+            except Exception:
+                content = _read(self.path)
+                if _encrypted_data(content) is None:
+                    raise
+                return self._load_encrypted(content)  # another program converted it just now
             try:
                 if self._cipher:
                     self._write(auth, replaces=content)
                 else:
                     self._restrict_mode()
             except Exception as e:
-                self._warn(f'[Audible] Your login works, but {self.path} could not be protected ({e}). '
-                           'It is still a plain file; the next start tries again.')
+                if not self._is_encrypted():  # else another program was faster
+                    self._warn(f'[Audible] Your login works, but {self.path} could not be protected ({e}). '
+                               'It is still a plain file; the next start tries again.')
             return auth
 
     def save(self, auth) -> None:
@@ -109,14 +118,27 @@ class AuthStore:
             except Exception as e:
                 self._warn(f'[Audible] Other users of this computer may be able to read {self.path} ({e}).')
 
+    def _load_encrypted(self, content: bytes):
+        import audible
+
+        return audible.Authenticator.from_dict(json.loads(self._decrypt(_encrypted_data(content))))
+
+    def _is_encrypted(self) -> bool:
+        try:
+            return _encrypted_data(_read(self.path)) is not None
+        except OSError:
+            return False
+
     def _write(self, auth, replaces: Optional[bytes] = None) -> None:
         """Writes a new file, reads it back and only then puts it in place of the old one."""
         import audible
 
         login = json.dumps(auth.to_dict(), indent=4).encode('utf-8')
         target = os.path.realpath(self.path)  # replace the file behind a link, not the link
+        folder = os.path.dirname(target)
+        _remove_old_temp_files(folder)
         # mkstemp creates the file with mode 600
-        handle, temp = tempfile.mkstemp(prefix='.audible-auth-', suffix='.tmp', dir=os.path.dirname(target))
+        handle, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.tmp', dir=folder)
         try:
             with os.fdopen(handle, 'wb') as fh:
                 fh.write(self._encrypt(login) if self._cipher else login)
@@ -163,6 +185,17 @@ class AuthStore:
             return self._cipher.unprotect(data)
         except OSError as e:
             raise AudibleError(f'it belongs to another Windows account or computer, or is damaged: {e}')
+
+
+def _remove_old_temp_files(folder: str) -> None:
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if (name.startswith(TEMP_PREFIX) and name.endswith('.tmp')
+                    and time.time() - os.lstat(path).st_mtime > TEMP_MAX_AGE_SECONDS):
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def _read(path: str) -> bytes:

@@ -38,9 +38,10 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
 - On Windows `auth_file` is encrypted for your Windows account (DPAPI): copied to another account or
-  computer it cannot be read. On Linux and macOS it is a plain file that only your user can read (mode 600).
+  computer it cannot be read, and other programs (audible-cli) cannot use it either. On Linux and macOS it is
+  a plain file that only your user can read (mode 600), if the file system supports access rights.
   A plain file from an older version is converted on the first use. If that fails, the login keeps working,
-  the file stays as it is and a message names the reason.
+  the file stays as it is and a message names the reason, at the latest with the next download.
 - If the file is damaged or belongs to another account, delete it and sign in again. The same goes for
   returning to an older version of this module, which cannot read the encrypted file.
 - Copies of the old plain file (backups) still give access to your Amazon account. To make them useless,

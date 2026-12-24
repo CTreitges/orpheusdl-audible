@@ -94,6 +94,7 @@ class ModuleInterface:
         self.auth_file = _resolve_path(settings.get('auth_file') or './config/audible-auth.json',
                                        module_controller.data_folder)
         self.whole_books = str(settings.get('output_format') or 'mp3').strip().lower() == 'm4b'
+        self._login_warnings = []
         self._api = api
         self._api_lock = threading.Lock()  # search and download may start the first login together
         self._cutter = cutter or ChapterCutter(
@@ -103,10 +104,27 @@ class ModuleInterface:
 
     # --- login -------------------------------------------------------------
 
+    def _warn_login(self, message: str):
+        self._login_warnings.append(message)
+        self._print(message)
+
+    def _repeat_login_warnings(self):
+        """The GUI shows no module output during a search, where the login is usually loaded first."""
+        messages, self._login_warnings = self._login_warnings, []
+        for message in messages:
+            self._print(message)
+
+    def _print(self, message: str):
+        oprint = self.module_controller.printer_controller.oprint
+        try:
+            oprint(message)
+        except UnicodeError:  # a console that cannot show every character of the path
+            oprint(message.encode('ascii', 'replace').decode('ascii'))
+
     def _load_auth(self):
         import audible
 
-        store = AuthStore(self.auth_file, self.module_controller.printer_controller.oprint, system_cipher())
+        store = AuthStore(self.auth_file, self._warn_login, system_cipher())
         if store.exists():
             try:
                 return store.load()
@@ -281,6 +299,7 @@ class ModuleInterface:
                            **kwargs) -> TrackDownloadInfo:
         try:
             api = self.api()
+            self._repeat_login_warnings()
             asin, index = split_track_id(track_id)
             chapters = api.chapters(asin)
             get_license = lambda: api.license(asin)  # noqa: E731
