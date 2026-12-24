@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 from .audible_api import AudibleError, Chapter, License
 
@@ -130,7 +130,8 @@ class ChapterCutter:
         self._locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._done: Dict[str, set] = {}
-        self._dropped_at: Dict[str, float] = {}
+        self._rejected_at: Dict[str, float] = {}
+        self._refetch: Set[str] = set()
         os.makedirs(self.cache_dir, exist_ok=True)
         self.remove_stale()
         # A book whose chapters were partly skipped is not "all cut"; never leave
@@ -163,9 +164,10 @@ class ChapterCutter:
 
     def _ensure_book(self, asin: str, get_license: Callable[[], License]) -> str:
         book = self.book_path(asin)
-        if os.path.isfile(book):
+        if os.path.isfile(book) and asin not in self._refetch:
             os.utime(book, (self._now(), self._now()))  # in use: keep it out of remove_stale
             return book
+        self._refetch.discard(asin)  # one attempt; if it fails, the old copy stays
         lic = get_license()
         raw = os.path.join(self.cache_dir, f"{asin}.aaxc" if lic.key else f"{asin}.src")
         try:
@@ -189,17 +191,16 @@ class ChapterCutter:
         os.close(fd)
         return out
 
-    def _drop_broken_book(self, asin: str) -> None:
-        """Remove a book that could not be cut, so that the next chapter or retry
-        downloads it again.
+    def _reject_book(self, asin: str) -> None:
+        """Let the next chapter or retry replace a book that could not be cut.
 
-        Only once per CACHE_MAX_AGE_SECONDS: if the new copy is just as broken, every
-        missing chapter would download the whole book again.
+        Only once per CACHE_MAX_AGE_SECONDS, and the old copy stays until the new one is
+        complete: otherwise every missing chapter could download the whole book again.
         """
         now = self._now()
-        if now - self._dropped_at.get(asin, float("-inf")) > CACHE_MAX_AGE_SECONDS:
-            self._dropped_at[asin] = now
-            os.remove(self.book_path(asin))
+        if now - self._rejected_at.get(asin, float("-inf")) > CACHE_MAX_AGE_SECONDS:
+            self._rejected_at[asin] = now
+            self._refetch.add(asin)
 
     def _finish(self, asin: str, index, total: int) -> None:
         done = self._done.setdefault(asin, set())
@@ -207,7 +208,8 @@ class ChapterCutter:
         if len(done) >= total:
             os.remove(self.book_path(asin))
             self._done.pop(asin, None)
-            self._dropped_at.pop(asin, None)
+            self._rejected_at.pop(asin, None)
+            self._refetch.discard(asin)
 
     def cut(self, asin: str, chapter: Chapter, total: int, get_license: Callable[[], License]) -> str:
         """Return the path of a temporary MP3 with this chapter."""
@@ -231,7 +233,7 @@ class ChapterCutter:
             except Exception as e:
                 os.remove(out)
                 if isinstance(e, AudibleError):  # too short or unreadable for ffmpeg
-                    self._drop_broken_book(asin)
+                    self._reject_book(asin)
                 raise
             self._finish(asin, chapter.index, total)
             return out
@@ -258,7 +260,7 @@ class ChapterCutter:
             except Exception as e:
                 os.remove(out)
                 if isinstance(e, AudibleError):
-                    self._drop_broken_book(asin)
+                    self._reject_book(asin)
                 raise
             finally:
                 os.remove(meta)

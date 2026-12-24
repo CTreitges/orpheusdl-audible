@@ -39,8 +39,11 @@ def cutter_for(tmp_path):
         downloads = []
 
         def download(url, target):
-            shutil.copyfile(sources[min(len(downloads), len(sources) - 1)], target)
+            source = sources[min(len(downloads), len(sources) - 1)]
             downloads.append(url)
+            if isinstance(source, Exception):
+                raise source
+            shutil.copyfile(source, target)
 
         clock = [1_000_000.0]
         cutter = ChapterCutter(cache_dir=str(tmp_path / "cache"), downloader=download, now=lambda: clock[0])
@@ -63,7 +66,7 @@ def test_incomplete_chapter_is_an_error_and_leaves_no_file(cutter_for, tone, cha
     cutter = cutter_for(tone(15))
     with pytest.raises(AudibleError, match=f"Chapter {chapter.index + 1} is incomplete, only [05] of"):
         _cut(cutter, chapter)
-    assert os.listdir(cutter.cache_dir) == []  # neither the chapter nor the broken book
+    assert os.listdir(cutter.cache_dir) == [f"{ASIN}.m4a"]
 
 
 def test_retry_after_a_broken_download_gets_a_new_copy(cutter_for, tone):
@@ -79,6 +82,19 @@ def test_a_book_that_stays_short_is_downloaded_twice_at_most(cutter_for, tone):
     for chapter in (CUT_OFF, MISSING, MISSING_SHORT):
         with pytest.raises(AudibleError, match="incomplete"):
             _cut(cutter, chapter)
+    assert len(cutter.downloads) == 2
+
+
+def test_a_failing_second_download_is_not_repeated_for_every_chapter(cutter_for, tone):
+    cutter = cutter_for(tone(15), OSError("connection reset"))
+    with pytest.raises(AudibleError, match="incomplete"):
+        _cut(cutter, CUT_OFF)
+    with pytest.raises(OSError):
+        _cut(cutter, MISSING)
+    for chapter in (MISSING, MISSING_SHORT):
+        with pytest.raises(AudibleError, match="incomplete"):
+            _cut(cutter, chapter)
+    assert os.path.isfile(_cut(cutter, INTRO))  # still in the old copy
     assert len(cutter.downloads) == 2
 
 
@@ -132,5 +148,5 @@ def test_whole_book_is_checked_too(cutter_for, tone):
     cutter = cutter_for(tone(15), tone(140))
     with pytest.raises(AudibleError, match="Book is incomplete"):
         cutter.whole_book(ASIN, "Title", CHAPTERS, _license)
-    assert os.listdir(cutter.cache_dir) == []
+    assert os.listdir(cutter.cache_dir) == [f"{ASIN}.m4a"]
     assert os.path.isfile(cutter.whole_book(ASIN, "Title", CHAPTERS, _license))
