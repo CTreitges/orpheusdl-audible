@@ -207,14 +207,15 @@ def test_note_replaces_a_link_without_a_target(program, old_file, tmp_path, monk
 
 
 @posix_only
-def test_note_is_readable_for_other_accounts_and_the_login_is_not(old_file, fixed_file):
+@pytest.mark.parametrize("umask", [0o000, 0o077])
+def test_note_is_readable_for_other_accounts_and_the_login_is_not(old_file, fixed_file, umask):
     """A shared program folder: a note that cannot be read would count as a login there."""
     write_plain(old_file)
-    umask = os.umask(0o077)
+    before = os.umask(umask)
     try:
         load([])
     finally:
-        os.umask(umask)
+        os.umask(before)
     assert old_file.read_bytes() == NOTE and stat.S_IMODE(old_file.stat().st_mode) == 0o644
     assert stat.S_IMODE(fixed_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(fixed_file.parent.stat().st_mode) == 0o700
