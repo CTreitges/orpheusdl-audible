@@ -8,8 +8,6 @@ from pathlib import Path
 
 from conftest import CORE, REPO
 
-MODULE_FILES = ("__init__.py", "interface.py", "audible_api.py", "cutter.py")
-
 
 def _probe(path):
     out = subprocess.run(
@@ -26,8 +24,8 @@ def _run_core(tmp_path, *mode):
     shutil.copytree(CORE, core, ignore=shutil.ignore_patterns(".git", "config", "__pycache__"))
     target = core / "modules" / "audiblebooks"
     target.mkdir(exist_ok=True)
-    for name in MODULE_FILES:
-        shutil.copy(REPO / name, target / name)
+    for path in REPO.glob("*.py"):
+        shutil.copy(path, target / path.name)
 
     out = tmp_path / "out"
     result = subprocess.run(
