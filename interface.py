@@ -4,7 +4,8 @@ A book is an album; its tracks are the chapters as MP3 (default) or, with
 output_format = m4b, the whole book as one file with chapter marks. An author
 is an artist; the artist "library" is the whole library. The first use opens
 the Amazon login in the browser (GUI dialog `audible_oauth_flow`, else a console
-prompt); the registered device is stored in `auth_file` and reused from then on.
+prompt); the registered device is stored in `auth_file` (protected, see auth_store.py)
+and reused from then on.
 """
 
 import json
@@ -20,6 +21,7 @@ from utils.models import (
 )
 
 from .audible_api import AudibleApi, AudibleError, Book, parse_asin, parse_author_link
+from .auth_store import AuthStore, system_cipher
 from .cutter import ChapterCutter
 
 module_information = ModuleInformation(
@@ -92,6 +94,7 @@ class ModuleInterface:
         self.auth_file = _resolve_path(settings.get('auth_file') or './config/audible-auth.json',
                                        module_controller.data_folder)
         self.whole_books = str(settings.get('output_format') or 'mp3').strip().lower() == 'm4b'
+        self._login_warnings = []
         self._api = api
         self._api_lock = threading.Lock()  # search and download may start the first login together
         self._cutter = cutter or ChapterCutter(
@@ -101,12 +104,30 @@ class ModuleInterface:
 
     # --- login -------------------------------------------------------------
 
+    def _warn_login(self, message: str):
+        self._login_warnings.append(message)
+        self._print(message)
+
+    def _repeat_login_warnings(self):
+        """The GUI shows no module output during a search, where the login is usually loaded first."""
+        messages, self._login_warnings = self._login_warnings, []
+        for message in messages:
+            self._print(message)
+
+    def _print(self, message: str):
+        oprint = self.module_controller.printer_controller.oprint
+        try:
+            oprint(message)
+        except UnicodeError:  # a console that cannot show every character of the path
+            oprint(message.encode('ascii', 'replace').decode('ascii'))
+
     def _load_auth(self):
         import audible
 
-        if os.path.isfile(self.auth_file):
+        store = AuthStore(self.auth_file, self._warn_login, system_cipher())
+        if store.exists():
             try:
-                return audible.Authenticator.from_file(self.auth_file)
+                return store.load()
             except Exception as e:
                 raise AudibleError(f'cannot read {self.auth_file} ({e}); delete the file to sign in again')
         handler = self.module_controller.get_gui_handler(GUI_LOGIN_HANDLER)
@@ -123,8 +144,7 @@ class ModuleInterface:
             raise
         except Exception as e:
             raise AudibleError(f'Audible login failed: {e}')
-        os.makedirs(os.path.dirname(self.auth_file), exist_ok=True)
-        auth.to_file(self.auth_file, encryption=False)
+        store.save(auth)
         return auth
 
     def api(self) -> AudibleApi:
@@ -279,6 +299,7 @@ class ModuleInterface:
                            **kwargs) -> TrackDownloadInfo:
         try:
             api = self.api()
+            self._repeat_login_warnings()
             asin, index = split_track_id(track_id)
             chapters = api.chapters(asin)
             get_license = lambda: api.license(asin)  # noqa: E731

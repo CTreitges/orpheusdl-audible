@@ -28,3 +28,25 @@ jobs:
       - run: python -m pytest -q
         env:
           ORPHEUSDL_CORE: ${{ runner.temp }}/core
+
+  # The login file is encrypted with Windows' own DPAPI, which only exists there.
+  login-file-windows:
+    runs-on: windows-latest
+    env:
+      ORPHEUS_REF: d8f339e497b414ed60080fff1cdd63a90f46b285
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          git clone https://github.com/bascurtiz/OrpheusDL "$RUNNER_TEMP/core"
+          git -C "$RUNNER_TEMP/core" checkout --quiet "$ORPHEUS_REF"
+      - run: pip install -r requirements.txt pytest requests aiohttp aiofiles tqdm
+      - run: python -m pytest -q -rs tests/test_auth_store.py
+        env:
+          ORPHEUSDL_CORE: ${{ runner.temp }}/core
