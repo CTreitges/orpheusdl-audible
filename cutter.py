@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional
 
 from .audible_api import AudibleError, Chapter, License
 
@@ -28,20 +28,20 @@ PAD_MARGIN_BYTES = 4 * 1024
 # Audible's chapter times and the audio differ slightly; more missing than this is a
 # broken book. Half the chapter at most, so that a missing short chapter counts too.
 MAX_MISSING_SECONDS = 5.0
+# Shorter than a few audio frames: ffmpeg may write nothing at all.
+MIN_CHECKED_SECONDS = 0.1
 
 # Runs ffmpeg and returns its log (stderr), which ends with the written "time=…" (-stats).
 Runner = Callable[[List[str]], str]
 Downloader = Callable[[str, str], None]
 
 
-class IncompleteBookError(AudibleError):
-    """The downloaded book has less audio than Audible's chapter list."""
-
-
 def run_ffmpeg(cmd: List[str]) -> str:
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
-        tail = (result.stderr or "").strip().splitlines()[-3:]
+        # Progress lines (-stats) would push the actual cause out of the message.
+        lines = [line for line in (result.stderr or "").strip().splitlines() if "time=" not in line]
+        tail = lines[-3:]
         raise AudibleError("ffmpeg failed: " + " | ".join(tail))
     return result.stderr or ""
 
@@ -59,8 +59,9 @@ def written_seconds(ffmpeg_log: str) -> float:
 def check_complete(what: str, expected: float, ffmpeg_log: str) -> None:
     """ffmpeg exits with 0 even if the book ends before or inside the chapter."""
     written = written_seconds(ffmpeg_log)
-    if expected - written > min(MAX_MISSING_SECONDS, expected / 2):
-        raise IncompleteBookError(f"{what} is incomplete: {written:.0f} of {expected:.0f} seconds")
+    if expected >= MIN_CHECKED_SECONDS and expected - written > min(MAX_MISSING_SECONDS, expected / 2):
+        # No colon: OrpheusDL only shows what follows the last one.
+        raise AudibleError(f"{what} is incomplete, only {written:.0f} of {expected:.0f} seconds are there")
 
 
 def download_file(url: str, target: str) -> None:
@@ -129,7 +130,7 @@ class ChapterCutter:
         self._locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._done: Dict[str, set] = {}
-        self._dropped: Set[str] = set()
+        self._dropped_at: Dict[str, float] = {}
         os.makedirs(self.cache_dir, exist_ok=True)
         self.remove_stale()
         # A book whose chapters were partly skipped is not "all cut"; never leave
@@ -188,14 +189,16 @@ class ChapterCutter:
         os.close(fd)
         return out
 
-    def _drop_incomplete_book(self, asin: str) -> None:
-        """Remove a broken book so that the next chapter or retry downloads it again.
+    def _drop_broken_book(self, asin: str) -> None:
+        """Remove a book that could not be cut, so that the next chapter or retry
+        downloads it again.
 
-        Only once per book: if the new copy is just as short, every missing chapter
-        would download the whole book again.
+        Only once per CACHE_MAX_AGE_SECONDS: if the new copy is just as broken, every
+        missing chapter would download the whole book again.
         """
-        if asin not in self._dropped:
-            self._dropped.add(asin)
+        now = self._now()
+        if now - self._dropped_at.get(asin, float("-inf")) > CACHE_MAX_AGE_SECONDS:
+            self._dropped_at[asin] = now
             os.remove(self.book_path(asin))
 
     def _finish(self, asin: str, index, total: int) -> None:
@@ -204,6 +207,7 @@ class ChapterCutter:
         if len(done) >= total:
             os.remove(self.book_path(asin))
             self._done.pop(asin, None)
+            self._dropped_at.pop(asin, None)
 
     def cut(self, asin: str, chapter: Chapter, total: int, get_license: Callable[[], License]) -> str:
         """Return the path of a temporary MP3 with this chapter."""
@@ -226,8 +230,8 @@ class ChapterCutter:
                 pad_mp3_to_min_size(out)
             except Exception as e:
                 os.remove(out)
-                if isinstance(e, IncompleteBookError):
-                    self._drop_incomplete_book(asin)
+                if isinstance(e, AudibleError):  # too short or unreadable for ffmpeg
+                    self._drop_broken_book(asin)
                 raise
             self._finish(asin, chapter.index, total)
             return out
@@ -253,8 +257,8 @@ class ChapterCutter:
                     check_complete("Book", end_ms / 1000, log)
             except Exception as e:
                 os.remove(out)
-                if isinstance(e, IncompleteBookError):
-                    self._drop_incomplete_book(asin)
+                if isinstance(e, AudibleError):
+                    self._drop_broken_book(asin)
                 raise
             finally:
                 os.remove(meta)

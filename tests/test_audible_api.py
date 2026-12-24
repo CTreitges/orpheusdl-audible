@@ -412,7 +412,7 @@ def test_failed_chapter_cut_leaves_no_temp_mp3(tmp_path):
     cutter = ChapterCutter(cache_dir=str(tmp_path), runner=runner, downloader=_fake_download)
     with pytest.raises(AudibleError, match="disk full"):
         cutter.cut("B000000001", Chapter(0, "A", 0, 1000), 2, lambda: License("u", "K", "I"))
-    assert sorted(os.listdir(tmp_path)) == ["B000000001.m4a"]
+    assert os.listdir(tmp_path) == []  # the book may be the cause: a retry downloads it again
 
 
 def test_cutter_removes_stale_cache_files(tmp_path):
