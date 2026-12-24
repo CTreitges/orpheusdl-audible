@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import atexit
 import os
+import re
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 from .audible_api import AudibleError, Chapter, License
 
@@ -24,16 +25,42 @@ CACHE_MAX_AGE_SECONDS = 30 * 60
 # very short chapters ("Dedication") are padded with empty tag space above that.
 CORE_MIN_FILE_BYTES = 100 * 1024
 PAD_MARGIN_BYTES = 4 * 1024
+# Audible's chapter times and the audio differ slightly; more missing than this is a
+# broken book. Half the chapter at most, so that a missing short chapter counts too.
+MAX_MISSING_SECONDS = 5.0
 
-Runner = Callable[[List[str]], None]
+# Runs ffmpeg and returns its log (stderr), which ends with the written "time=…" (-stats).
+Runner = Callable[[List[str]], str]
 Downloader = Callable[[str, str], None]
 
 
-def run_ffmpeg(cmd: List[str]) -> None:
+class IncompleteBookError(AudibleError):
+    """The downloaded book has less audio than Audible's chapter list."""
+
+
+def run_ffmpeg(cmd: List[str]) -> str:
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         tail = (result.stderr or "").strip().splitlines()[-3:]
         raise AudibleError("ffmpeg failed: " + " | ".join(tail))
+    return result.stderr or ""
+
+
+def written_seconds(ffmpeg_log: str) -> float:
+    """Length of the file ffmpeg wrote; 0 if it wrote no audio ("time=N/A")."""
+    times = re.findall(r"\btime=(\S+)", ffmpeg_log)
+    match = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", times[-1]) if times else None
+    if not match:
+        return 0.0
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def check_complete(what: str, expected: float, ffmpeg_log: str) -> None:
+    """ffmpeg exits with 0 even if the book ends before or inside the chapter."""
+    written = written_seconds(ffmpeg_log)
+    if expected - written > min(MAX_MISSING_SECONDS, expected / 2):
+        raise IncompleteBookError(f"{what} is incomplete: {written:.0f} of {expected:.0f} seconds")
 
 
 def download_file(url: str, target: str) -> None:
@@ -102,6 +129,7 @@ class ChapterCutter:
         self._locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._done: Dict[str, set] = {}
+        self._dropped: Set[str] = set()
         os.makedirs(self.cache_dir, exist_ok=True)
         self.remove_stale()
         # A book whose chapters were partly skipped is not "all cut"; never leave
@@ -160,6 +188,16 @@ class ChapterCutter:
         os.close(fd)
         return out
 
+    def _drop_incomplete_book(self, asin: str) -> None:
+        """Remove a broken book so that the next chapter or retry downloads it again.
+
+        Only once per book: if the new copy is just as short, every missing chapter
+        would download the whole book again.
+        """
+        if asin not in self._dropped:
+            self._dropped.add(asin)
+            os.remove(self.book_path(asin))
+
     def _finish(self, asin: str, index, total: int) -> None:
         done = self._done.setdefault(asin, set())
         done.add(index)
@@ -174,8 +212,8 @@ class ChapterCutter:
             self.remove_stale()
             out = self._temp_file(f"{asin}-{chapter.index + 1:03d}-", ".mp3")
             try:
-                self._run([
-                    self.ffmpeg, "-y", "-v", "error",
+                log = self._run([
+                    self.ffmpeg, "-y", "-v", "error", "-stats",
                     "-ss", f"{chapter.start_ms / 1000:.3f}",
                     "-i", book,
                     "-t", f"{chapter.length_ms / 1000:.3f}",
@@ -183,9 +221,13 @@ class ChapterCutter:
                     "-c:a", "libmp3lame", "-b:a", self.bitrate,
                     out,
                 ])
+                # Before padding: that would make even an empty file look complete.
+                check_complete(f"Chapter {chapter.index + 1}", chapter.length_ms / 1000, log)
                 pad_mp3_to_min_size(out)
-            except Exception:
+            except Exception as e:
                 os.remove(out)
+                if isinstance(e, IncompleteBookError):
+                    self._drop_incomplete_book(asin)
                 raise
             self._finish(asin, chapter.index, total)
             return out
@@ -200,14 +242,19 @@ class ChapterCutter:
             try:
                 with open(meta, "w", encoding="utf-8") as fh:
                     fh.write(chapters_ffmetadata(title, chapters))
-                self._run([
-                    self.ffmpeg, "-y", "-v", "error",
+                log = self._run([
+                    self.ffmpeg, "-y", "-v", "error", "-stats",
                     "-i", book, "-i", meta,
                     "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1",
                     "-c", "copy", "-f", "mp4", out,
                 ])
-            except Exception:
+                if chapters:
+                    end_ms = max(c.start_ms + c.length_ms for c in chapters)
+                    check_complete("Book", end_ms / 1000, log)
+            except Exception as e:
                 os.remove(out)
+                if isinstance(e, IncompleteBookError):
+                    self._drop_incomplete_book(asin)
                 raise
             finally:
                 os.remove(meta)
