@@ -4,7 +4,8 @@ A book is an album; its tracks are the chapters as MP3 (default) or, with
 output_format = m4b, the whole book as one file with chapter marks. An author
 is an artist; the artist "library" is the whole library. The first use opens
 the Amazon login in the browser (GUI dialog `audible_oauth_flow`, else a console
-prompt); the registered device is stored in `auth_file` and reused from then on.
+prompt); the registered device is stored in `auth_file` (protected, see auth_store.py)
+and reused from then on.
 """
 
 import json
@@ -20,6 +21,7 @@ from utils.models import (
 )
 
 from .audible_api import AudibleApi, AudibleError, Book, parse_asin, parse_author_link
+from .auth_store import AuthStore, system_cipher
 from .cutter import ChapterCutter
 
 module_information = ModuleInformation(
@@ -104,9 +106,10 @@ class ModuleInterface:
     def _load_auth(self):
         import audible
 
-        if os.path.isfile(self.auth_file):
+        store = AuthStore(self.auth_file, self.module_controller.printer_controller.oprint, system_cipher())
+        if store.exists():
             try:
-                return audible.Authenticator.from_file(self.auth_file)
+                return store.load()
             except Exception as e:
                 raise AudibleError(f'cannot read {self.auth_file} ({e}); delete the file to sign in again')
         handler = self.module_controller.get_gui_handler(GUI_LOGIN_HANDLER)
@@ -123,8 +126,7 @@ class ModuleInterface:
             raise
         except Exception as e:
             raise AudibleError(f'Audible login failed: {e}')
-        os.makedirs(os.path.dirname(self.auth_file), exist_ok=True)
-        auth.to_file(self.auth_file, encryption=False)
+        store.save(auth)
         return auth
 
     def api(self) -> AudibleApi:

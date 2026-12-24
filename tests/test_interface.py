@@ -25,6 +25,7 @@ def _controller(tmp_path, settings=None, handlers=None):
         data_folder=str(data),
         module_error=ModuleError,
         get_gui_handler=lambda name: (handlers or {}).get(name),
+        printer_controller=types.SimpleNamespace(oprint=print),
     )
 
 
@@ -240,13 +241,8 @@ def test_track_download_returns_temp_mp3(module):
 # --- login -------------------------------------------------------------------
 
 class FakeAuth:
-    def __init__(self):
-        self.saved = None
-
-    def to_file(self, filename, encryption=None):
-        self.saved = (filename, encryption)
-        with open(filename, "w", encoding="utf-8") as fh:
-            json.dump({"fake": True}, fh)
+    def to_dict(self):
+        return {"locale_code": "de"}
 
 
 def test_login_uses_existing_auth_file(tmp_path, monkeypatch):
@@ -254,11 +250,12 @@ def test_login_uses_existing_auth_file(tmp_path, monkeypatch):
     auth_file.parent.mkdir()
     auth_file.write_text("{}")
     loaded = []
-    monkeypatch.setattr(audible.Authenticator, "from_file", classmethod(lambda cls, f: loaded.append(f) or "auth"))
+    existing = FakeAuth()
+    monkeypatch.setattr(audible.Authenticator, "from_file", classmethod(lambda cls, f: loaded.append(f) or existing))
     monkeypatch.setattr(audible.Authenticator, "from_login_external",
                         classmethod(lambda cls, **kw: pytest.fail("must not log in again")))
     module = ModuleInterface(_controller(tmp_path), cutter=FakeCutter())
-    assert module._load_auth() == "auth"
+    assert module._load_auth() is existing
     assert loaded == [str(auth_file)]
 
 
@@ -278,7 +275,7 @@ def test_first_login_goes_through_gui_dialog_and_saves_device(tmp_path, monkeypa
     module = ModuleInterface(controller, cutter=FakeCutter())
     assert module._load_auth() is created
     assert dialog_calls == [("https://login.example", "Audible")]
-    assert created.saved == (str(tmp_path / "config" / "a.json"), False)
+    assert (tmp_path / "config" / "a.json").is_file()
 
 
 def test_failed_login_becomes_module_error(tmp_path, monkeypatch):

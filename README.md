@@ -20,7 +20,7 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `locale` | `de` | Audible marketplace (`de`, `us`, `uk`, `fr`, …) |
-| `auth_file` | `./config/audible-auth.json` | Registered device; created on the first login |
+| `auth_file` | `./config/audible-auth.json` | Registered device; created on the first login, protected (see below) |
 | `mp3_bitrate` | `128k` | MP3 bitrate per chapter |
 | `output_format` | `mp3` | `mp3`: one MP3 per chapter (re-encoded, plays everywhere). `m4b`: the whole book as one `.m4a` with chapter marks, original audio (no re-encoding), saved as `<author> - <title>.m4a` |
 
@@ -37,7 +37,14 @@ ffmpeg must be available (OrpheusDL setting `global.advanced.ffmpeg_path`, other
 - Multi-part books download as one book.
 - First use: the Amazon login opens in the browser. After signing in you see a "not found" page;
   copy its address into the dialog (GUI) or the console. The device is then stored in `auth_file`.
-  If that file gets damaged, delete it and sign in again.
+- On Windows `auth_file` is encrypted for your Windows account (DPAPI): copied to another account or
+  computer it cannot be read. On Linux and macOS it is a plain file that only your user can read (mode 600).
+  A plain file from an older version is converted on the first use. If that fails, the login keeps working,
+  the file stays as it is and a message names the reason.
+- If the file is damaged or belongs to another account, delete it and sign in again. The same goes for
+  returning to an older version of this module, which cannot read the encrypted file.
+- Copies of the old plain file (backups) still give access to your Amazon account. To make them useless,
+  remove the device in your Amazon account.
 - The book is downloaded and decrypted once with the key from your account's licence, then cut into chapters.
   The decrypted copy sits in the temp folder `orpheusdl-audible` and is removed when all chapters are cut,
   when the module is used again after 30 minutes without use, or when the app closes.
