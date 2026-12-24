@@ -135,6 +135,7 @@ class UserLogin:
     def remove(self, login: dict) -> List[Tuple[str, Optional[Exception]]]:
         """Deletes this login, also a second copy that a failed move left behind. Returns the same as AuthStore."""
         with file_lock:
+            remove_old_temp_files(os.path.dirname(self._old.path))
             left = self._old.remove(login) if _holds_login(self._old.path) else []
             left += self._fixed.remove(login)
             if not self._fixed.exists():

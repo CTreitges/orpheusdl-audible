@@ -101,7 +101,7 @@ def _amazon_error(answer) -> Optional[str]:
         error = error.get('message') or error.get('code') or error
     if error:
         return str(error)
-    return None if 'success' in response else 'unexpected answer'
+    return None if isinstance(response.get('success'), dict) else 'unexpected answer'
 
 
 class ModuleInterface:

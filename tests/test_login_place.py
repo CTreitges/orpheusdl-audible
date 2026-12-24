@@ -224,10 +224,15 @@ def test_note_is_readable_for_other_accounts_and_the_login_is_not(old_file, fixe
 @windows_only
 def test_folder_in_the_profile_inherits_its_access_rights(old_file, fixed_file):
     """Mode 700 cuts the inheritance (Python 3.13): after one start as administrator the user would be locked out."""
+    def icacls(*args):
+        return subprocess.run(["icacls", *args], cwd=home, capture_output=True, check=True).stdout.split()[1:]
+
+    home = fixed_file.parents[1]
+    icacls(".", "/grant", "*S-1-5-32-545:(OI)(CI)(RX)")  # the group Users: a right that only an heir gets
+    (home / "ordinary").mkdir()
     write_plain(old_file)
     load([])
-    rights = subprocess.run(["icacls", str(fixed_file.parent)], capture_output=True, check=True).stdout
-    assert b"(I)" in rights
+    assert icacls(fixed_file.parent.name) == icacls("ordinary")
 
 
 def test_another_copy_of_the_program_folder_uses_the_login_in_the_profile(program, old_file, fixed_file):
@@ -480,7 +485,8 @@ def test_sign_out_removes_only_this_device_and_the_login(program, old_file, fixe
     ({"response": {"success": {}, "error": {"code": "ServerError"}}}, "ServerError"),
     *[(answer, "unexpected answer") for answer in (
         None, {}, [], "success", {"response": {}}, {"response": "success"}, {"response": {"error": {}}},
-        {"success": {}}, {"message": "Forbidden"}, {"response": {"challenge": {}}})],
+        {"success": {}}, {"message": "Forbidden"}, {"response": {"challenge": {}}}, {"response": {"success": None}},
+        {"response": {"success": False}})],
 ])
 def test_login_stays_if_amazon_does_not_confirm(old_file, fixed_file, amazon, answer, reason):
     write_plain(old_file)
@@ -576,9 +582,12 @@ def test_sign_out_names_another_login_also_if_a_file_is_stuck(old_file, fixed_fi
     assert str(old_file) in message and f"Another login is still stored in {fixed_file}" in message
 
 
-def test_sign_out_removes_the_leftover_of_a_killed_program(old_file, fixed_file, amazon):
+@pytest.mark.parametrize("moved", [False, True])
+def test_sign_out_removes_the_leftover_of_a_killed_program(old_file, fixed_file, amazon, moved):
     write_plain(old_file)
     write_plain(fixed_file)
+    if moved:
+        old_file.write_bytes(NOTE)
     leftovers = [path.parent / ".audible-auth-a.tmp" for path in (old_file, fixed_file)]
     for leftover in leftovers:
         leftover.write_text(MARKER)
