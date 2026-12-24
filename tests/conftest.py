@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+import audible
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -23,3 +24,13 @@ _spec = importlib.util.spec_from_file_location(
 _pkg = importlib.util.module_from_spec(_spec)
 sys.modules["audiblebooks"] = _pkg
 _spec.loader.exec_module(_pkg)
+
+
+@pytest.fixture(autouse=True)
+def user_profile(tmp_path_factory, monkeypatch):
+    """The login in the real user profile is out of reach of every test, and none may sign a device out unasked."""
+    home = tmp_path_factory.mktemp("profile")
+    monkeypatch.setenv({"win32": "LOCALAPPDATA", "darwin": "HOME"}.get(sys.platform, "XDG_CONFIG_HOME"), str(home))
+    monkeypatch.setattr(audible.Authenticator, "deregister_device",
+                        lambda self, **kwargs: pytest.fail("must not sign out at Amazon"))
+    return home

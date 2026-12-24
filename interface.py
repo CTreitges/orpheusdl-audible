@@ -4,8 +4,8 @@ A book is an album; its tracks are the chapters as MP3 (default) or, with
 output_format = m4b, the whole book as one file with chapter marks. An author
 is an artist; the artist "library" is the whole library. The first use opens
 the Amazon login in the browser (GUI dialog `audible_oauth_flow`, else a console
-prompt); the registered device is stored in `auth_file` (protected, see auth_store.py)
-and reused from then on.
+prompt); the registered device is stored protected (auth_store.py), by default in the
+user's profile (login_place.py), and reused until `sign_out` is called.
 """
 
 import json
@@ -23,13 +23,16 @@ from utils.models import (
 from .audible_api import AudibleApi, AudibleError, Book, parse_asin, parse_author_link
 from .auth_store import AuthStore, system_cipher
 from .cutter import ChapterCutter
+from .login_place import UserLogin, user_folder
+
+DEFAULT_AUTH_FILE = './config/audible-auth.json'  # stands for the fixed place in the user profile, see login_place.py
 
 module_information = ModuleInformation(
     service_name='Audible',
     module_supported_modes=ModuleModes.download,
     session_settings={
         'locale': 'de',
-        'auth_file': './config/audible-auth.json',
+        'auth_file': DEFAULT_AUTH_FILE,
         'mp3_bitrate': '128k',
         'output_format': 'mp3',  # mp3 = one MP3 per chapter, m4b = whole book with chapter marks
     },
@@ -84,6 +87,17 @@ def _ffmpeg_path(data_folder: str) -> str:
     return value or 'ffmpeg'
 
 
+def _amazon_error(answer) -> Optional[str]:
+    """The error in Amazon's answer to a sign-out. The library itself raises for every status but 200."""
+    if not isinstance(answer, dict):
+        return None
+    response = answer.get('response')
+    error = answer.get('error') or (response.get('error') if isinstance(response, dict) else None)
+    if isinstance(error, dict):
+        error = error.get('message') or error.get('code') or error
+    return str(error) if error else None
+
+
 class ModuleInterface:
     def __init__(self, module_controller: ModuleController, api: Optional[AudibleApi] = None,
                  cutter: Optional[ChapterCutter] = None):
@@ -91,8 +105,9 @@ class ModuleInterface:
         self.exception = module_controller.module_error
         settings = module_controller.module_settings
         self.locale = (settings.get('locale') or 'de').strip()
-        self.auth_file = _resolve_path(settings.get('auth_file') or './config/audible-auth.json',
-                                       module_controller.data_folder)
+        auth_file = str(settings.get('auth_file') or '').strip() or DEFAULT_AUTH_FILE
+        self._default_place = auth_file.replace('\\', '/') == DEFAULT_AUTH_FILE
+        self.auth_file = _resolve_path(auth_file, module_controller.data_folder)
         self.whole_books = str(settings.get('output_format') or 'mp3').strip().lower() == 'm4b'
         self._login_warnings = []
         self._api = api
@@ -109,7 +124,10 @@ class ModuleInterface:
         self._print(message)
 
     def _repeat_login_warnings(self):
-        """The GUI shows no module output during a search, where the login is usually loaded first."""
+        """The GUI shows no module output during a search, where the login is usually loaded first.
+
+        Messages from there come again with the next download, all others were visible the first time.
+        """
         messages, self._login_warnings = self._login_warnings, []
         for message in messages:
             self._print(message)
@@ -121,15 +139,21 @@ class ModuleInterface:
         except UnicodeError:  # a console that cannot show every character of the path
             oprint(message.encode('ascii', 'replace').decode('ascii'))
 
+    def _login_store(self):
+        folder = user_folder() if self._default_place else None
+        if folder:
+            return UserLogin(self.auth_file, folder, self._warn_login, system_cipher())
+        return AuthStore(self.auth_file, self._warn_login, system_cipher())
+
     def _load_auth(self):
         import audible
 
-        store = AuthStore(self.auth_file, self._warn_login, system_cipher())
+        store = self._login_store()
         if store.exists():
             try:
                 return store.load()
             except Exception as e:
-                raise AudibleError(f'cannot read {self.auth_file} ({e}); delete the file to sign in again')
+                raise AudibleError(f'cannot read {store.path} ({e}); delete the file to sign in again')
         handler = self.module_controller.get_gui_handler(GUI_LOGIN_HANDLER)
         callback = None
         if handler:
@@ -147,7 +171,7 @@ class ModuleInterface:
         store.save(auth)
         return auth
 
-    def api(self) -> AudibleApi:
+    def api(self, in_search: bool = False) -> AudibleApi:
         with self._api_lock:
             if self._api is None:
                 import audible
@@ -159,7 +183,45 @@ class ModuleInterface:
                     raise self.exception(str(e))
                 client = audible.Client(auth=auth)
                 self._api = AudibleApi(client, lambda lr: decrypt_voucher_from_licenserequest(auth, lr))
+                if not in_search:
+                    self._login_warnings.clear()  # already seen, see _repeat_login_warnings
             return self._api
+
+    def sign_out(self) -> bool:
+        """Removes this device from the Amazon account, then deletes the stored login. False: nobody is signed in.
+
+        Only for an explicit request of the user, nothing in this module calls it. As long as Amazon has not
+        confirmed, the login stays: it is the only way to remove the device from here.
+        """
+        with self._api_lock:
+            store = self._login_store()
+            if not store.exists():
+                self._print('[Audible] You are not signed in.')
+                return False
+            path = store.path
+            try:
+                auth = store.read()
+                login = auth.to_dict()  # as stored; signing out may refresh the access token
+            except Exception as e:
+                raise self.exception(f'Audible sign-out failed: cannot read {path} ({e}). '
+                                     'Remove the device in your Amazon account and delete the file.')
+            try:
+                answer = auth.deregister_device(deregister_all=False)  # never the user's other devices
+                error = _amazon_error(answer)
+                if error:
+                    raise AudibleError(error)
+            except Exception as e:
+                raise self.exception(f'Audible sign-out failed: Amazon did not confirm it ({str(e) or type(e).__name__}). '
+                                     f'The login stays in {path}. If the device is no longer listed in your '
+                                     'Amazon account, delete the file.')
+            self._api = None
+            try:
+                store.remove(login)
+            except Exception as e:
+                raise self.exception(f'You are signed out of Audible, but {path} could not be deleted ({e}). '
+                                     'Please delete it yourself.')
+            self._print('[Audible] You are signed out, the stored login was deleted.')
+            return True
 
     def _fail(self, what: str, error: Exception):
         """Every failure reaches the core as the module error, with a readable message."""
@@ -186,11 +248,11 @@ class ModuleInterface:
         # Books are albums (chapters are the tracks inside), authors are artists.
         try:
             if query_type is DownloadTypeEnum.album:
-                return [self._book_result(book) for book in self.api().search(query, limit)]
+                return [self._book_result(book) for book in self.api(in_search=True).search(query, limit)]
             if query_type is DownloadTypeEnum.artist:
                 return [
                     SearchResult(result_id=aid, name=name, additional=[f'{count} book' + ('s' if count > 1 else '')])
-                    for aid, name, count in self.api().authors(query, limit)
+                    for aid, name, count in self.api(in_search=True).authors(query, limit)
                 ]
         except Exception as e:
             raise self._fail('Audible search', e)
