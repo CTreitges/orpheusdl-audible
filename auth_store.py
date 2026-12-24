@@ -14,7 +14,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 from .audible_api import AudibleError
 
@@ -24,7 +24,9 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 TEMP_PREFIX = '.audible-auth-'
 TEMP_MAX_AGE_SECONDS = 60  # writing takes milliseconds; an older one is left from a killed program
 
-_file_lock = threading.Lock()  # two module instances of one app may load the same file together
+# Two module instances of one app may load the same file together. Reentrant, because UserLogin (login_place.py)
+# holds it around its own steps.
+file_lock = threading.RLock()
 
 
 class _DataBlob(ctypes.Structure):
@@ -78,19 +80,12 @@ class AuthStore:
         return os.path.isfile(self.path)
 
     def load(self):
-        import audible
-
-        with _file_lock:
-            content = _read(self.path)
+        """The stored login. A plain file is protected on the way."""
+        with file_lock:
+            remove_old_temp_files(os.path.dirname(os.path.realpath(self.path)))
+            content, auth = self._read_login()
             if _encrypted_data(content) is not None:
-                return self._load_encrypted(content)
-            try:
-                auth = audible.Authenticator.from_file(self.path)
-            except Exception:
-                content = _read(self.path)
-                if _encrypted_data(content) is None:
-                    raise
-                return self._load_encrypted(content)  # another program converted it just now
+                return auth
             try:
                 if self._cipher:
                     self._write(auth, replaces=content)
@@ -102,11 +97,15 @@ class AuthStore:
                                'It is still a plain file; the next start tries again.')
             return auth
 
+    def read(self):
+        """The stored login, the file stays as it is."""
+        with file_lock:
+            return self._read_login()[1]
+
     def save(self, auth) -> None:
         """Stores a new login. Never raises and never falls back to a plain file: the login works anyway."""
-        with _file_lock:
+        with file_lock:
             try:
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
                 self._write(auth)
             except Exception as e:
                 self._warn(f'[Audible] You are signed in, but the login could not be saved to {self.path} ({e}). '
@@ -118,47 +117,65 @@ class AuthStore:
             except Exception as e:
                 self._warn(f'[Audible] Other users of this computer may be able to read {self.path} ({e}).')
 
-    def _load_encrypted(self, content: bytes):
+    def add(self, auth) -> None:
+        """Stores a login where there is none yet. Raises, also if the file exists."""
+        with file_lock:
+            self._write(auth, new=True)
+
+    def remove(self, login: dict) -> List[Tuple[str, Optional[Exception]]]:
+        """Deletes the file if it holds this login (`Authenticator.to_dict()`).
+
+        Returns what is still there: (path, error), the error is None if the file holds another login.
+        """
+        with file_lock:
+            path = os.path.realpath(self.path)
+            remove_old_temp_files(os.path.dirname(path))
+            if not self.exists():
+                return []
+            try:
+                if self.read().to_dict() != login:
+                    return [(self.path, None)]
+                os.remove(path)
+                return []
+            except Exception as e:
+                return [(self.path, e)]
+
+    def _read_login(self):
+        """(content of the file, login)"""
         import audible
 
-        return audible.Authenticator.from_dict(json.loads(self._decrypt(_encrypted_data(content))))
+        content = read_file(self.path)
+        if _encrypted_data(content) is None:
+            try:
+                return content, audible.Authenticator.from_file(self.path)
+            except Exception:
+                content = read_file(self.path)
+                if _encrypted_data(content) is None:
+                    raise
+                # else another program converted it just now
+        return content, audible.Authenticator.from_dict(json.loads(self._decrypt(_encrypted_data(content))))
 
     def _is_encrypted(self) -> bool:
         try:
-            return _encrypted_data(_read(self.path)) is not None
+            return _encrypted_data(read_file(self.path)) is not None
         except OSError:
             return False
 
-    def _write(self, auth, replaces: Optional[bytes] = None) -> None:
-        """Writes a new file, reads it back and only then puts it in place of the old one."""
+    def _write(self, auth, replaces: Optional[bytes] = None, new: bool = False) -> None:
         import audible
 
         login = json.dumps(auth.to_dict(), indent=4).encode('utf-8')
-        target = os.path.realpath(self.path)  # replace the file behind a link, not the link
-        folder = os.path.dirname(target)
-        _remove_old_temp_files(folder)
-        # mkstemp creates the file with mode 600
-        handle, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.tmp', dir=folder)
-        try:
-            with os.fdopen(handle, 'wb') as fh:
-                fh.write(self._encrypt(login) if self._cipher else login)
-                fh.flush()
-                os.fsync(fh.fileno())
-            written = _read(temp)
+
+        def check(written: bytes):
             if self._cipher:
                 written = self._decrypt(_encrypted_data(written) or '')
             if written != login:
                 raise AudibleError('the new file does not contain the same login')
             audible.Authenticator.from_dict(json.loads(written))
-            if replaces is not None and _read(target) != replaces:
-                raise AudibleError('the file was changed meanwhile')
-            os.replace(temp, target)
-        except BaseException:
-            try:
-                os.remove(temp)
-            except OSError:
-                pass
-            raise
+
+        # realpath: replace the file behind a link, not the link
+        write_file(os.path.realpath(self.path), self._encrypt(login) if self._cipher else login,
+                   check=check, replaces=replaces, new=new)
 
     def _restrict_mode(self) -> None:
         if stat.S_IMODE(os.stat(self.path).st_mode) & 0o077:
@@ -187,8 +204,66 @@ class AuthStore:
             raise AudibleError(f'it belongs to another Windows account or computer, or is damaged: {e}')
 
 
-def _remove_old_temp_files(folder: str) -> None:
-    for name in os.listdir(folder):
+def write_file(path: str, content: bytes, check: Optional[Callable[[bytes], None]] = None,
+               replaces: Optional[bytes] = None, new: bool = False, public: bool = False) -> None:
+    """Writes a new file, reads it back and only then puts it in place of the old one.
+
+    `check` gets what is on the disk and raises if that is not good. `replaces` is what the old file must
+    still contain. With `new` an existing file is never replaced (FileExistsError). With `public` other
+    accounts may read the file.
+    """
+    folder = os.path.dirname(path)
+    # Windows: the profile is private anyway, and mode 700 would cut the inherited access rights (Python 3.13).
+    # After one start as administrator the user could not open the folder any more.
+    os.makedirs(folder, mode=0o777 if os.name == 'nt' else 0o700, exist_ok=True)
+    remove_old_temp_files(folder)
+    # mkstemp creates the file with mode 600
+    handle, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(handle, 'wb') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if public:
+            try:
+                os.chmod(temp, 0o644)
+            except OSError:
+                pass  # a file system without access rights
+        if check:
+            check(read_file(temp))
+        if replaces is not None and read_file(path) != replaces:
+            raise AudibleError('the file was changed meanwhile')
+        if new:
+            _move_to_free_name(temp, path)
+        else:
+            os.replace(temp, path)
+    finally:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass  # it is in its place now
+
+
+def _move_to_free_name(temp: str, path: str) -> None:
+    if os.name == 'nt':
+        os.rename(temp, path)  # refuses an existing file, elsewhere it would replace it
+        return
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        raise
+    except OSError:  # a file system without hard links
+        if os.path.lexists(path):
+            raise FileExistsError(f'{path} exists')
+        os.replace(temp, path)
+
+
+def remove_old_temp_files(folder: str) -> None:
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return  # no reason to stop: a folder may allow writing but not listing
+    for name in names:
         path = os.path.join(folder, name)
         try:
             if (name.startswith(TEMP_PREFIX) and name.endswith('.tmp')
@@ -198,7 +273,7 @@ def _remove_old_temp_files(folder: str) -> None:
             pass
 
 
-def _read(path: str) -> bytes:
+def read_file(path: str) -> bytes:
     with open(path, 'rb') as fh:
         return fh.read()
 

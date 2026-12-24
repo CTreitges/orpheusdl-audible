@@ -1,5 +1,6 @@
 """The real OrpheusDL core downloads a book through this module (only Audible itself is faked)."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 
 from conftest import CORE, REPO
+from test_auth_store import MARKER, login_data
 
 
 def _probe(path):
@@ -19,21 +21,38 @@ def _probe(path):
     return dict(line.split("=", 1) for line in out.strip().splitlines())
 
 
-def _run_core(tmp_path, *mode):
+def _copy_core(tmp_path):
     core = tmp_path / "core"
     shutil.copytree(CORE, core, ignore=shutil.ignore_patterns(".git", "config", "__pycache__"))
     target = core / "modules" / "audiblebooks"
     target.mkdir(exist_ok=True)
     for path in REPO.glob("*.py"):
         shutil.copy(path, target / path.name)
+    return core
 
-    out = tmp_path / "out"
-    result = subprocess.run(
-        [sys.executable, "-X", "utf8", str(REPO / "tests" / "e2e" / "run_core_download.py"), str(out), *mode],
-        cwd=core, capture_output=True, text=True, encoding="utf-8", timeout=300,
-    )
+
+def _run_script(core, name, *args):
+    result = subprocess.run([sys.executable, "-X", "utf8", str(REPO / "tests" / "e2e" / name), *args],
+                            cwd=core, capture_output=True, text=True, encoding="utf-8", timeout=300)
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-    return out, result
+    return result
+
+
+def _run_core(tmp_path, *mode):
+    out = tmp_path / "out"
+    return out, _run_script(_copy_core(tmp_path), "run_core_download.py", str(out), *mode)
+
+
+def test_core_moves_an_old_login_and_signs_out(tmp_path, user_profile):
+    core = _copy_core(tmp_path)
+    (core / "config").mkdir()
+    (core / "config" / "audible-auth.json").write_text(json.dumps(login_data()), encoding="utf-8")
+    output = _run_script(core, "run_core_login.py").stdout
+    result = json.loads(output.split("RESULT ", 1)[1])
+    assert result["before"] is True and "holds no login" in result["old_file"] and MARKER not in result["old_file"]
+    assert user_profile in Path(result["path"]).parents
+    assert result["left"] == [False, False]
+    assert "could not" not in output and "You are signed out" in output
 
 
 def test_core_downloads_whole_book_as_m4b_with_chapter_marks(tmp_path):

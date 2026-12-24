@@ -9,6 +9,7 @@ import audible
 import pytest
 
 from audiblebooks import auth_store
+from audiblebooks.audible_api import Book, Chapter
 from audiblebooks.auth_store import ENCRYPTED_FORMAT, AuthStore
 from audiblebooks.interface import ModuleInterface
 from utils.models import DownloadTypeEnum
@@ -275,24 +276,68 @@ def test_leftover_of_a_killed_program_is_removed_but_not_a_running_one(auth_file
     assert not old.exists() and fresh.exists() and other.exists() and auth_file.is_file()
 
 
+def test_leftover_of_a_killed_program_is_removed_when_the_login_is_loaded(auth_file):
+    """Regression (review): outside Windows only a new login cleaned up, so a plain leftover stayed for good."""
+    cipher = auth_store.system_cipher()
+    AuthStore(str(auth_file), pytest.fail, cipher).save(new_login())
+    old, fresh = (auth_file.parent / n for n in (".audible-auth-a.tmp", ".audible-auth-b.tmp"))
+    for path in (old, fresh):
+        path.write_text(MARKER)
+    os.utime(old, (1, 1))
+    assert AuthStore(str(auth_file), pytest.fail, cipher).load().to_dict() == login_data()
+    assert not old.exists() and fresh.exists()
+
+
+def test_folder_that_cannot_be_listed_still_takes_a_new_login(auth_file, monkeypatch):
+    """Regression (review): a folder with write but no read access (mode 300)."""
+    monkeypatch.setattr(auth_store.os, "listdir", refuse)
+    AuthStore(str(auth_file), pytest.fail, FakeCipher()).save(new_login())
+    assert AuthStore(str(auth_file), pytest.fail, FakeCipher()).load().to_dict() == login_data()
+
+
 # --- the message reaches the user ---------------------------------------------------------------
 
-def test_message_from_a_search_is_repeated_once_at_the_next_download(plain_file, monkeypatch):
-    """Regression (review): the GUI drops module output during a search, usually the first use."""
+@pytest.fixture
+def module_with_message(plain_file, monkeypatch):
+    """Loading the login gives a message; Audible itself is faked. Returns (module, messages)."""
     monkeypatch.setattr("audiblebooks.interface.system_cipher", RefusingCipher)
-    api = types.SimpleNamespace(search=lambda query, limit: [], chapters=lambda asin: ["chapter"], license=None)
+    book = Book(asin="B000000001", title="x", authors=["y"], narrators=[], publisher=None, release_date=None,
+                cover_url=None, runtime_seconds=1)
+    api = types.SimpleNamespace(search=lambda query, limit: [], authors=lambda query, limit: [], book=lambda asin: book,
+                                chapters=lambda asin: [Chapter(0, "Prolog", 0, 1000)], license=None)
     monkeypatch.setattr("audiblebooks.interface.AudibleApi", lambda client, decrypt: api)
     monkeypatch.setattr(audible, "Client", lambda auth: None)
     messages = []
     module = make_module(plain_file, messages)
     module._cutter = types.SimpleNamespace(cut=lambda *args: "chapter.mp3")
-    module.search(DownloadTypeEnum.album, "x")
+    return module, messages
+
+
+@pytest.mark.parametrize("query_type", [DownloadTypeEnum.album, DownloadTypeEnum.artist])
+def test_message_from_a_search_is_repeated_once_at_the_next_download(module_with_message, query_type):
+    """Regression (review): the GUI drops module output during a search, usually the first use."""
+    module, messages = module_with_message
+    module.search(query_type, "x")
     assert len(messages) == 1
     messages.clear()  # what the GUI does
     module.get_track_download("B000000001:0")
     assert len(messages) == 1 and "could not be protected" in messages[0]
     module.get_track_download("B000000001:0")
     assert len(messages) == 1
+
+
+@pytest.mark.parametrize("first_call", [
+    lambda module: module.get_album_info("B000000001"),
+    lambda module: module.get_track_info("B000000001:0"),
+    lambda module: None,
+])
+def test_message_comes_once_when_the_first_use_is_a_download(module_with_message, first_call):
+    """Regression (review): the text came when the login was loaded and again with the first chapter."""
+    module, messages = module_with_message
+    first_call(module)
+    module.get_track_download("B000000001:0")
+    module.get_track_download("B000000001:0")
+    assert len(messages) == 1 and "could not be protected" in messages[0]
 
 
 def test_console_without_the_characters_of_the_path_does_not_stop_the_login(tmp_path, monkeypatch):

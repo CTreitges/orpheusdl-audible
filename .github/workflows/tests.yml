@@ -47,6 +47,6 @@ jobs:
           git clone https://github.com/bascurtiz/OrpheusDL "$RUNNER_TEMP/core"
           git -C "$RUNNER_TEMP/core" checkout --quiet "$ORPHEUS_REF"
       - run: pip install -r requirements.txt pytest requests aiohttp aiofiles tqdm
-      - run: python -m pytest -q -rs tests/test_auth_store.py
+      - run: python -m pytest -q -rs tests/test_auth_store.py tests/test_login_place.py
         env:
           ORPHEUSDL_CORE: ${{ runner.temp }}/core
