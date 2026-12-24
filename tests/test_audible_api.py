@@ -247,6 +247,7 @@ class Recorder:
             raise AudibleError("ffmpeg failed: bad key")
         with open(cmd[-1], "wb") as fh:
             fh.write(b"x")
+        return "size=1KiB time=99:00:00.00 speed=1x"
 
 
 def _fake_download(url, target):
@@ -406,7 +407,7 @@ def test_failed_chapter_cut_leaves_no_temp_mp3(tmp_path):
     def runner(cmd):
         if "libmp3lame" in cmd:
             raise AudibleError("ffmpeg failed: disk full")
-        Recorder()(cmd)
+        return Recorder()(cmd)
 
     cutter = ChapterCutter(cache_dir=str(tmp_path), runner=runner, downloader=_fake_download)
     with pytest.raises(AudibleError, match="disk full"):
