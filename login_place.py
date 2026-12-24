@@ -11,7 +11,7 @@ The note is needed because OrpheusDL-GUI takes a file at the old place as the si
 import json
 import os
 import sys
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 from .audible_api import AudibleError
 from .auth_store import AuthStore, file_lock, read_file, remove_old_temp_files, write_file
@@ -77,6 +77,13 @@ class UserLogin:
     def read(self):
         return self._in_use().read()
 
+    def _is_one_file(self) -> bool:
+        """True if both paths lead to the same file, for example because `config` is a link to the profile."""
+        try:
+            return os.path.samefile(self._old.path, self._fixed.path)
+        except OSError:
+            return False
+
     def load(self):
         with file_lock:
             if not _holds_login(self._old.path):
@@ -84,7 +91,7 @@ class UserLogin:
                 auth = self._fixed.load()
                 self._leave_note()
                 return auth
-            if os.path.islink(self._old.path):
+            if os.path.islink(self._old.path) or self._is_one_file():
                 return self._old.load()  # the user keeps the login somewhere else on purpose
             auth = None
             try:
@@ -92,14 +99,23 @@ class UserLogin:
                 auth = self._old.read()
                 self._move(auth, before)
             except Exception as e:
-                if not _holds_login(self._old.path):  # another program moved it just now
-                    return self._fixed.load()
-                if auth is None:
-                    raise
-                self._warn(f'[Audible] Your login works, but it could not be moved from {self._old.path} to '
-                           f'{self._fixed.path} ({e}). It stays in the program folder.')
-                return self._old.load()
+                if auth and _holds_login(self._old.path):
+                    copy = f' A second copy is in {self._fixed.path}.' if self._has_copy(auth) else ''
+                    self._warn(f'[Audible] Your login works, but it could not be moved from {self._old.path} to '
+                               f'{self._fixed.path} ({e}). It stays in the program folder.{copy}')
+                try:
+                    return self._old.load()
+                except Exception:
+                    if _holds_login(self._old.path):
+                        raise
+                    return self._fixed.load()  # another program moved it just now
             return auth
+
+    def _has_copy(self, auth) -> bool:
+        try:
+            return self._fixed.read().to_dict() == auth.to_dict()
+        except Exception:
+            return False
 
     def _move(self, auth, before: bytes) -> None:
         try:
@@ -108,7 +124,7 @@ class UserLogin:
             pass  # from an interrupted move, another program, or another copy of this program folder
         if self._fixed.load().to_dict() != auth.to_dict():
             raise AudibleError('there is already another login; delete the one you do not need')
-        write_file(self._old.path, NOTE, replaces=before)
+        write_file(self._old.path, NOTE, replaces=before, public=True)
 
     def save(self, auth) -> None:
         with file_lock:
@@ -116,19 +132,20 @@ class UserLogin:
             if self._fixed.exists():
                 self._leave_note()
 
-    def remove(self, login: dict) -> None:
-        """Deletes this login, also a second copy that a failed move left behind."""
+    def remove(self, login: dict) -> List[Tuple[str, Optional[Exception]]]:
+        """Deletes this login, also a second copy that a failed move left behind. Returns the same as AuthStore."""
         with file_lock:
-            if _holds_login(self._old.path):
-                self._old.remove(login)
-            self._fixed.remove(login)
+            left = self._old.remove(login) if _holds_login(self._old.path) else []
+            left += self._fixed.remove(login)
             if not self._fixed.exists():
                 self._remove_note()
+            return left
 
     def _leave_note(self) -> None:
         try:
-            if not os.path.lexists(self._old.path):
-                write_file(self._old.path, NOTE, new=True)
+            if not os.path.isfile(self._old.path):
+                dead_link = os.path.islink(self._old.path)  # to the GUI it looks like no login at all
+                write_file(self._old.path, NOTE, new=not dead_link, public=True)
         except OSError:
             pass  # the login works; the GUI only leaves Audible out when it searches all services
 

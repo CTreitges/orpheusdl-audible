@@ -3,6 +3,8 @@
 import base64
 import json
 import os
+import stat
+import subprocess
 import types
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from audiblebooks.interface import DEFAULT_AUTH_FILE, ModuleInterface
 from audiblebooks.login_place import FILE_NAME, NOTE, user_folder
 from test_auth_store import (
     MARKER, FakeCipher, ModuleError, RefusingCipher, assert_protected, login_data, new_login, posix_only, refuse,
+    windows_only,
 )
 
 
@@ -65,6 +68,12 @@ def allow_login(monkeypatch, login=new_login):
 
 def names(folder):
     return sorted(p.name for p in folder.iterdir())
+
+
+def test_no_test_reaches_amazon_by_accident():
+    """Not by a call: without the replacement in conftest.py it would open the real login."""
+    for name in ("from_login_external", "deregister_device"):
+        assert getattr(audible.Authenticator, name).__module__ == "conftest"
 
 
 # --- where the login is stored -------------------------------------------------------------------
@@ -160,6 +169,66 @@ def test_a_link_in_the_program_folder_stays(old_file, fixed_file, tmp_path):
     assert_protected(target)
 
 
+def link_folder(link, target):
+    if os.name == "nt":  # a junction needs no special right
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_config_folder_that_leads_to_the_profile_keeps_its_login(program, old_file, fixed_file, protected):
+    """Regression (review): both paths are the same file, the note replaced the only login."""
+    write_plain(fixed_file)
+    if protected:
+        make_module([], auth_file=str(fixed_file))._load_auth()
+    old_file.parent.rmdir()
+    link_folder(old_file.parent, fixed_file.parent)
+    messages = []
+    assert load(messages) == login_data()
+    assert load(messages) == login_data()
+    assert_protected(fixed_file)
+    assert messages == [] and names(fixed_file.parent) == [FILE_NAME]
+
+
+def test_note_replaces_a_link_without_a_target(program, old_file, tmp_path, monkeypatch):
+    """Regression (review): the GUI took the new login for "not signed in" from then on."""
+    target = tmp_path / "elsewhere.json"
+    try:
+        old_file.symlink_to(target)
+    except OSError:
+        pytest.skip("no right to create links")
+    allow_login(monkeypatch)
+    messages = []
+    assert load(messages) == login_data()
+    assert gui_says_signed_in(program) and not old_file.is_symlink() and not target.exists()
+    assert old_file.read_bytes() == NOTE and messages == []
+
+
+@posix_only
+def test_note_is_readable_for_other_accounts_and_the_login_is_not(old_file, fixed_file):
+    """A shared program folder: a note that cannot be read would count as a login there."""
+    write_plain(old_file)
+    umask = os.umask(0o077)
+    try:
+        load([])
+    finally:
+        os.umask(umask)
+    assert old_file.read_bytes() == NOTE and stat.S_IMODE(old_file.stat().st_mode) == 0o644
+    assert stat.S_IMODE(fixed_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(fixed_file.parent.stat().st_mode) == 0o700
+
+
+@windows_only
+def test_folder_in_the_profile_inherits_its_access_rights(old_file, fixed_file):
+    """Mode 700 cuts the inheritance (Python 3.13): after one start as administrator the user would be locked out."""
+    write_plain(old_file)
+    load([])
+    rights = subprocess.run(["icacls", str(fixed_file.parent)], capture_output=True, check=True).stdout
+    assert b"(I)" in rights
+
+
 def test_another_copy_of_the_program_folder_uses_the_login_in_the_profile(program, old_file, fixed_file):
     write_plain(fixed_file)
     messages = []
@@ -213,7 +282,7 @@ def test_another_login_in_the_profile_is_never_replaced(old_file, fixed_file):
     assert load(messages) == login_data()
     assert make_module([], auth_file=str(fixed_file))._load_auth().refresh_token == "Atnr|other"
     assert len(messages) == 2 and str(old_file) in messages[0] and str(fixed_file) in messages[0]
-    assert "another login" in messages[0] and "made-up" not in messages[0]
+    assert "another login" in messages[0] and "made-up" not in messages[0] and "second copy" not in messages[0]
 
 
 def test_profile_that_cannot_be_written_keeps_the_old_file(old_file, fixed_file):
@@ -222,7 +291,7 @@ def test_profile_that_cannot_be_written_keeps_the_old_file(old_file, fixed_file)
     messages = []
     assert load(messages) == login_data()
     assert_protected(old_file)
-    assert len(messages) == 1 and "could not be moved" in messages[0]
+    assert len(messages) == 1 and "could not be moved" in messages[0] and "second copy" not in messages[0]
 
 
 def with_another_token(content):
@@ -258,7 +327,7 @@ def test_old_file_that_cannot_be_replaced_stays_in_use_and_is_moved_later(old_fi
         patch.setattr(os, "replace", lambda a, b: refuse() if str(b) == str(old_file) else real(a, b))
         assert load(messages) == login_data()
     assert old_file.read_bytes() == before
-    assert "could not be moved" in messages[0]
+    assert "could not be moved" in messages[0] and f"second copy is in {fixed_file}" in messages[0]
     messages.clear()
     assert load(messages) == login_data()
     assert old_file.read_bytes() == NOTE and messages == []
@@ -276,6 +345,37 @@ def test_old_file_changed_during_the_move_is_not_lost(old_file, monkeypatch):
     messages = []
     assert load(messages)["refresh_token"] == "Atnr|newer"
     assert old_file.read_bytes() != NOTE and "changed meanwhile" in messages[0]
+
+
+def test_another_program_finishes_the_move_after_ours_failed(old_file, fixed_file, monkeypatch):
+    """Regression (review): on Windows the old file cannot be replaced while another program reads it."""
+    write_plain(old_file)
+    real_replace, real_load = os.replace, auth_store.AuthStore.load
+
+    def load_after_the_other_program(self):
+        if self.path == str(old_file):
+            old_file.write_bytes(NOTE)
+        return real_load(self)
+
+    monkeypatch.setattr(os, "replace", lambda a, b: refuse() if str(b) == str(old_file) else real_replace(a, b))
+    monkeypatch.setattr(auth_store.AuthStore, "load", load_after_the_other_program)
+    assert load([]) == login_data()
+    assert old_file.read_bytes() == NOTE and fixed_file.is_file()
+
+
+def test_failed_load_never_names_a_file_it_did_not_read(old_file, fixed_file, monkeypatch):
+    """Regression (review): the message told the user to delete the good file in the profile."""
+    old_file.write_text("damaged")
+
+    def load_fails(self):
+        write_plain(fixed_file)
+        old_file.write_bytes(NOTE)
+        raise RuntimeError("damaged")
+
+    monkeypatch.setattr(login_place.UserLogin, "load", load_fails)
+    with pytest.raises(ModuleError) as error:
+        make_module([]).api()
+    assert str(old_file) in str(error.value) and str(fixed_file) not in str(error.value)
 
 
 @pytest.mark.parametrize("moment", ["before the read", "after the read"])
@@ -376,6 +476,10 @@ def test_sign_out_removes_only_this_device_and_the_login(program, old_file, fixe
     (TimeoutError(), "TimeoutError"),
     ({"response": {"error": {"code": "InvalidToken", "message": "The token is invalid"}}}, "The token is invalid"),
     ({"error": "invalid_request"}, "invalid_request"),
+    ({"response": {"success": {}, "error": {"code": "ServerError"}}}, "ServerError"),
+    *[(answer, "unexpected answer") for answer in (
+        None, {}, [], "success", {"response": {}}, {"response": "success"}, {"response": {"error": {}}},
+        {"success": {}}, {"message": "Forbidden"}, {"response": {"challenge": {}}})],
 ])
 def test_login_stays_if_amazon_does_not_confirm(old_file, fixed_file, amazon, answer, reason):
     write_plain(old_file)
@@ -407,21 +511,86 @@ def test_sign_out_with_a_path_the_user_chose(program, fixed_file, amazon):
 def test_sign_out_keeps_another_login_and_removes_a_second_copy(old_file, fixed_file, amazon):
     write_plain(old_file)
     write_plain(fixed_file, refresh_token="Atnr|other")
-    assert make_module([]).sign_out() is True
+    messages = []
+    assert make_module(messages).sign_out() is True
     assert amazon.calls == [(login_data()["refresh_token"], False)]
     assert not old_file.exists() and fixed_file.is_file()
+    assert len(messages) == 1 and f"Another login is still stored in {fixed_file}" in messages[0]
 
+    messages.clear()
     write_plain(old_file)
     write_plain(fixed_file)
-    assert make_module([]).sign_out() is True
+    assert make_module(messages).sign_out() is True
     assert not old_file.exists() and not fixed_file.exists()
+    assert len(messages) == 1 and "nother login" not in messages[0]
+
+
+def test_sign_out_reports_a_login_that_came_meanwhile(program, fixed_file, amazon, monkeypatch):
+    path = program / "config" / "mine.json"
+    write_plain(path)
+    real = audible.Authenticator.deregister_device
+
+    def slow(self, **kwargs):
+        write_plain(path, refresh_token="Atnr|newer")  # another program signs in while Amazon answers
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(audible.Authenticator, "deregister_device", slow)
+    messages = []
+    assert make_module(messages, auth_file="./config/mine.json").sign_out() is True
+    assert path.is_file() and f"Another login is still stored in {path}" in messages[0]
+
+
+def sign_out_error():
+    with pytest.raises(ModuleError, match="You are signed out .*could not be deleted.*delete it yourself") as error:
+        make_module([]).sign_out()
+    return str(error.value)
+
+
+@pytest.mark.parametrize("stuck", ["old", "new", "both"])
+def test_sign_out_tries_both_files_and_names_what_is_left(old_file, fixed_file, amazon, monkeypatch, stuck):
+    """Regression (review): it stopped at the first file, and the next start used the second copy."""
+    write_plain(old_file)
+    write_plain(fixed_file)
+    kept = {"old": [old_file], "new": [fixed_file], "both": [old_file, fixed_file]}[stuck]
+    real = os.remove
+    monkeypatch.setattr(os, "remove", lambda path: refuse() if Path(path) in kept else real(path))
+    message = sign_out_error()
+    for path in (old_file, fixed_file):
+        assert path.exists() is (path in kept) and (str(path) in message) is (path in kept)
+
+
+def test_sign_out_names_the_damaged_file_and_not_the_deleted_one(old_file, fixed_file, amazon):
+    write_plain(old_file)
+    fixed_file.parent.mkdir()
+    fixed_file.write_text("damaged")
+    message = sign_out_error()
+    assert not old_file.exists() and str(old_file) not in message and str(fixed_file) in message
+
+
+def test_sign_out_names_another_login_also_if_a_file_is_stuck(old_file, fixed_file, amazon, monkeypatch):
+    write_plain(old_file)
+    write_plain(fixed_file, refresh_token="Atnr|other")
+    monkeypatch.setattr(os, "remove", refuse)
+    message = sign_out_error()
+    assert str(old_file) in message and f"Another login is still stored in {fixed_file}" in message
+
+
+def test_sign_out_removes_the_leftover_of_a_killed_program(old_file, fixed_file, amazon):
+    write_plain(old_file)
+    write_plain(fixed_file)
+    leftovers = [path.parent / ".audible-auth-a.tmp" for path in (old_file, fixed_file)]
+    for leftover in leftovers:
+        leftover.write_text(MARKER)
+        os.utime(leftover, (1, 1))
+    assert make_module([]).sign_out() is True
+    assert names(old_file.parent) == names(fixed_file.parent) == []
 
 
 def test_sign_out_names_the_file_it_could_not_delete(old_file, fixed_file, amazon, monkeypatch):
     write_plain(fixed_file)
     monkeypatch.setattr(auth_store.os, "remove", refuse)
-    with pytest.raises(ModuleError, match="You are signed out .*could not be deleted.*in use"):
-        make_module([]).sign_out()
+    message = sign_out_error()
+    assert str(fixed_file) in message and "in use" in message and str(old_file) not in message
 
 
 def test_sign_out_with_an_unreadable_file_names_the_way_out(fixed_file, amazon):

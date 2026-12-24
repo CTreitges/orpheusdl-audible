@@ -59,6 +59,7 @@ the folder, pass it on or throw it away. All copies of the program under your us
 - A login from an older version moves there on the first use. `config/audible-auth.json` then only holds a note
   without login data; OrpheusDL-GUI takes this file as the sign that Audible is signed in. If the move fails, or
   another login is already there, the old file stays in use and a message names the reason.
+  If several people share one program folder, the login moves to the one who starts the program first.
 - A path you set yourself in `auth_file` is never moved.
 - On Windows the file is encrypted for your Windows account (DPAPI): copied to another account or
   computer it cannot be read, and other programs (audible-cli) cannot use it either. On Linux and macOS it is
@@ -71,7 +72,8 @@ the folder, pass it on or throw it away. All copies of the program under your us
   sign out (see below) or remove the device in your Amazon account.
 - **Sign out:** this command, run in the OrpheusDL folder, removes the device from your Amazon account and then
   deletes the stored login. Your other Audible devices stay signed in. The module never does this by itself. If
-  Amazon does not confirm it, the login stays and the message says so.
+  Amazon does not confirm it, the login stays and the message says so. The message also names a file that could
+  not be deleted and another login that is still stored.
 
   ```
   python -c "from orpheus.core import Orpheus; Orpheus().load_module('audiblebooks').sign_out()"

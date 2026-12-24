@@ -28,9 +28,11 @@ _spec.loader.exec_module(_pkg)
 
 @pytest.fixture(autouse=True)
 def user_profile(tmp_path_factory, monkeypatch):
-    """The login in the real user profile is out of reach of every test, and none may sign a device out unasked."""
+    """The login in the real user profile is out of reach of every test, and none may sign in or out unasked."""
     home = tmp_path_factory.mktemp("profile")
     monkeypatch.setenv({"win32": "LOCALAPPDATA", "darwin": "HOME"}.get(sys.platform, "XDG_CONFIG_HOME"), str(home))
     monkeypatch.setattr(audible.Authenticator, "deregister_device",
                         lambda self, **kwargs: pytest.fail("must not sign out at Amazon"))
+    monkeypatch.setattr(audible.Authenticator, "from_login_external",
+                        classmethod(lambda cls, **kwargs: pytest.fail("must not sign in at Amazon")))
     return home

@@ -303,7 +303,7 @@ def module_with_message(plain_file, monkeypatch):
     monkeypatch.setattr("audiblebooks.interface.system_cipher", RefusingCipher)
     book = Book(asin="B000000001", title="x", authors=["y"], narrators=[], publisher=None, release_date=None,
                 cover_url=None, runtime_seconds=1)
-    api = types.SimpleNamespace(search=lambda query, limit: [], book=lambda asin: book,
+    api = types.SimpleNamespace(search=lambda query, limit: [], authors=lambda query, limit: [], book=lambda asin: book,
                                 chapters=lambda asin: [Chapter(0, "Prolog", 0, 1000)], license=None)
     monkeypatch.setattr("audiblebooks.interface.AudibleApi", lambda client, decrypt: api)
     monkeypatch.setattr(audible, "Client", lambda auth: None)
@@ -313,10 +313,11 @@ def module_with_message(plain_file, monkeypatch):
     return module, messages
 
 
-def test_message_from_a_search_is_repeated_once_at_the_next_download(module_with_message):
+@pytest.mark.parametrize("query_type", [DownloadTypeEnum.album, DownloadTypeEnum.artist])
+def test_message_from_a_search_is_repeated_once_at_the_next_download(module_with_message, query_type):
     """Regression (review): the GUI drops module output during a search, usually the first use."""
     module, messages = module_with_message
-    module.search(DownloadTypeEnum.album, "x")
+    module.search(query_type, "x")
     assert len(messages) == 1
     messages.clear()  # what the GUI does
     module.get_track_download("B000000001:0")

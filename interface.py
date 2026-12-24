@@ -88,14 +88,20 @@ def _ffmpeg_path(data_folder: str) -> str:
 
 
 def _amazon_error(answer) -> Optional[str]:
-    """The error in Amazon's answer to a sign-out. The library itself raises for every status but 200."""
-    if not isinstance(answer, dict):
-        return None
+    """None if Amazon confirmed the sign-out, otherwise what is wrong with its answer.
+
+    The library itself raises for every status but 200. Success has the same form as in the answer to a
+    registration (`register` in the library), everything else does not count as a confirmation.
+    """
+    answer = answer if isinstance(answer, dict) else {}
     response = answer.get('response')
-    error = answer.get('error') or (response.get('error') if isinstance(response, dict) else None)
+    response = response if isinstance(response, dict) else {}
+    error = answer.get('error') or response.get('error')
     if isinstance(error, dict):
         error = error.get('message') or error.get('code') or error
-    return str(error) if error else None
+    if error:
+        return str(error)
+    return None if 'success' in response else 'unexpected answer'
 
 
 class ModuleInterface:
@@ -150,10 +156,11 @@ class ModuleInterface:
 
         store = self._login_store()
         if store.exists():
+            path = store.path  # before loading: afterwards it may be the good file another program just wrote
             try:
                 return store.load()
             except Exception as e:
-                raise AudibleError(f'cannot read {store.path} ({e}); delete the file to sign in again')
+                raise AudibleError(f'cannot read {path} ({e}); delete the file to sign in again')
         handler = self.module_controller.get_gui_handler(GUI_LOGIN_HANDLER)
         callback = None
         if handler:
@@ -215,12 +222,14 @@ class ModuleInterface:
                                      f'The login stays in {path}. If the device is no longer listed in your '
                                      'Amazon account, delete the file.')
             self._api = None
-            try:
-                store.remove(login)
-            except Exception as e:
-                raise self.exception(f'You are signed out of Audible, but {path} could not be deleted ({e}). '
-                                     'Please delete it yourself.')
-            self._print('[Audible] You are signed out, the stored login was deleted.')
+            left = store.remove(login)
+            stuck = ' and '.join(f'{path} ({error})' for path, error in left if error)
+            others = ''.join(f' Another login is still stored in {path}; sign out again to remove that one, too.'
+                             for path, error in left if not error)
+            if stuck:
+                raise self.exception(f'You are signed out of Audible, but the login could not be deleted: {stuck}. '
+                                     f'Please delete it yourself.{others}')
+            self._print(f'[Audible] You are signed out, this login was deleted.{others}')
             return True
 
     def _fail(self, what: str, error: Exception):

@@ -14,7 +14,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 from .audible_api import AudibleError
 
@@ -122,11 +122,23 @@ class AuthStore:
         with file_lock:
             self._write(auth, new=True)
 
-    def remove(self, login: dict) -> None:
-        """Deletes the file if it holds this login (`Authenticator.to_dict()`)."""
+    def remove(self, login: dict) -> List[Tuple[str, Optional[Exception]]]:
+        """Deletes the file if it holds this login (`Authenticator.to_dict()`).
+
+        Returns what is still there: (path, error), the error is None if the file holds another login.
+        """
         with file_lock:
-            if self.exists() and self.read().to_dict() == login:
-                os.remove(os.path.realpath(self.path))
+            path = os.path.realpath(self.path)
+            remove_old_temp_files(os.path.dirname(path))
+            if not self.exists():
+                return []
+            try:
+                if self.read().to_dict() != login:
+                    return [(self.path, None)]
+                os.remove(path)
+                return []
+            except Exception as e:
+                return [(self.path, e)]
 
     def _read_login(self):
         """(content of the file, login)"""
@@ -193,14 +205,17 @@ class AuthStore:
 
 
 def write_file(path: str, content: bytes, check: Optional[Callable[[bytes], None]] = None,
-               replaces: Optional[bytes] = None, new: bool = False) -> None:
+               replaces: Optional[bytes] = None, new: bool = False, public: bool = False) -> None:
     """Writes a new file, reads it back and only then puts it in place of the old one.
 
     `check` gets what is on the disk and raises if that is not good. `replaces` is what the old file must
-    still contain. With `new` an existing file is never replaced (FileExistsError).
+    still contain. With `new` an existing file is never replaced (FileExistsError). With `public` other
+    accounts may read the file.
     """
     folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    # Windows: the profile is private anyway, and mode 700 would cut the inherited access rights (Python 3.13).
+    # After one start as administrator the user could not open the folder any more.
+    os.makedirs(folder, mode=0o777 if os.name == 'nt' else 0o700, exist_ok=True)
     remove_old_temp_files(folder)
     # mkstemp creates the file with mode 600
     handle, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.tmp', dir=folder)
@@ -209,6 +224,11 @@ def write_file(path: str, content: bytes, check: Optional[Callable[[bytes], None
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if public:
+            try:
+                os.chmod(temp, 0o644)
+            except OSError:
+                pass  # a file system without access rights
         if check:
             check(read_file(temp))
         if replaces is not None and read_file(path) != replaces:
